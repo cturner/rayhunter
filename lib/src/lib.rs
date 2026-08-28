@@ -47,6 +47,8 @@ pub enum Device {
     Pinephone,
     Uz801,
     Moxee,
+    /// Orbic Speed 5G (X55 platform). Config value: "orbicr500l5"
+    OrbicR500L5,
 }
 
 /// Facts about the device rayhunter is running on, gathered at runtime and

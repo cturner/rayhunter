@@ -310,10 +310,96 @@ struct DiagLoggingModeParam {
     mode_param: u8,
 }
 
+// X55-generation kernels (android-msm 4.19, e.g. Orbic Speed 5G R500L5) define
+// diag_logging_mode_param_t as a 24-byte struct. The legacy 9-byte
+// DiagLoggingModeParam above fails deterministically with -EINVAL there: the
+// kernel copy_from_user()s the full 24 bytes, so pd_mask and device_mask are
+// read from past the end of the userspace buffer, and diag_switch_logging()
+// hard-rejects device_mask == 0 ("asking for mode switch with no device mask
+// set"). Layout from drivers/char/diag/diagchar.h in the 4.19 tree.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct DiagLoggingModeParamX55 {
+    req_mode: u32,
+    peripheral_mask: u32,
+    pd_mask: u32,
+    mode_param: u8,
+    diag_id: u8,
+    pd_val: u8,
+    reserved: u8,
+    peripheral: i32,
+    device_mask: i32,
+}
+
+// Must match sizeof(struct diag_logging_mode_param_t) in the 4.19 driver.
+const _: () = assert!(std::mem::size_of::<DiagLoggingModeParamX55>() == 24);
+
+// DIAG_CON_* peripheral bit masks from the X55-era diagchar.h
+const DIAG_CON_APSS: u32 = 0x01;
+const DIAG_CON_MPSS: u32 = 0x02;
+const DIAG_CON_ALL: u32 = 0xff;
+
+// Candidate (peripheral_mask, device_mask) pairs to probe on X55. device_mask
+// is a bitmask of MD devices (procs) in the kernel, not peripherals; bit 0 =
+// proc 0. diag_switch_logging_proc() returns on the first failing proc, so
+// narrower device masks are tried before wider ones. Untested until hardware
+// is available -- the info! log line tells us which candidate wins.
+fn x55_probe_params(mode: u32) -> Vec<DiagLoggingModeParamX55> {
+    let mk = |peripheral_mask: u32, device_mask: i32| DiagLoggingModeParamX55 {
+        req_mode: mode,
+        peripheral_mask,
+        pd_mask: 0,
+        mode_param: 0,
+        diag_id: 0,
+        pd_val: 0,
+        reserved: 0,
+        peripheral: -1,
+        device_mask,
+    };
+    vec![
+        mk(DIAG_CON_APSS | DIAG_CON_MPSS, 1),
+        mk(DIAG_CON_ALL, 1),
+        mk(DIAG_CON_APSS | DIAG_CON_MPSS, 0x3),
+        mk(DIAG_CON_MPSS, 1),
+        mk(DIAG_CON_ALL, -1),
+    ]
+}
+
+fn enable_frame_readwrite_x55(fd: i32, mode: u32) -> DiagResult<()> {
+    unsafe {
+        for params in x55_probe_params(mode) {
+            let mut params = params;
+            let ret = libc::ioctl(
+                fd,
+                DIAG_IOCTL_SWITCH_LOGGING,
+                &mut params as *mut DiagLoggingModeParamX55,
+            );
+            if ret == 0 {
+                info!(
+                    "switched diag logging mode (X55 params): req_mode={mode} peripheral_mask={:#x} device_mask={:#x}",
+                    params.peripheral_mask, params.device_mask
+                );
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            debug!(
+                "X55 switch_logging attempt failed (peripheral_mask={:#x} device_mask={:#x}): {err}",
+                params.peripheral_mask, params.device_mask
+            );
+        }
+    }
+    Err(DiagDeviceError::InitializationFailed(
+        "DIAG_IOCTL_SWITCH_LOGGING ioctl failed for all X55 parameter candidates".to_string(),
+    ))
+}
+
 // Triggers the diag device's debug logging mode
 fn enable_frame_readwrite(fd: i32, mode: u32, configured_device: &Device) -> DiagResult<()> {
     unsafe {
         if libc::ioctl(fd, DIAG_IOCTL_SWITCH_LOGGING, mode, 0, 0, 0) < 0 {
+            if configured_device == &Device::OrbicR500L5 {
+                return enable_frame_readwrite_x55(fd, mode);
+            }
             let mut try_params = vec![DiagLoggingModeParam {
                 req_mode: mode,
                 peripheral_mask: u32::MAX,

@@ -253,6 +253,9 @@ async fn run_with_config(
             Device::Wingtech => display::wingtech::update_ui,
             Device::Pinephone => display::headless::update_ui,
             Device::Uz801 => display::uz801::update_ui,
+            // R500L5 has a full touchscreen UI; until an orbic-style status
+            // display is ported, run headless (web UI still works).
+            Device::OrbicR500L5 => display::headless::update_ui,
         };
         update_ui(&task_tracker, &config, shutdown_token.clone(), ui_update_rx);
 
