@@ -101,7 +101,79 @@ pub struct MessagesContainer {
     pub messages: Vec<HdlcEncapsulatedMessage>,
 }
 
+/// `diag_get_remote()` returns the negated bridge index for modem-ish procs
+/// (`MDM=-1`, `MDM2=-2`, `QSC=-5`), otherwise `0`. As a `u32` this is >= 0xFFFF
+/// 0000, which can never be a valid tuple length for a delivered diag item.
+/// This is the per-item discriminator between a proc-0 entry `[u32 len][data]`
+/// and a remote-proc entry `[u32 remote_token][u32 len][data]`.
+const REMOTE_TOKEN_MIN: u32 = 0xFFFF_0000;
+
 impl MessagesContainer {
+    /// Parse a memory-device read container by hand, bounded by the buffer.
+    ///
+    /// The kernel diag driver (`diag_md_copy_to_user`) emits `[u32 data_type]
+    /// [u32 num_data]` followed by `num_data` entries of `[u32 len][data]`
+    /// (proc 0) or `[u32 remote_token][u32 len][data]` (remote proc). The
+    /// derived `DekuRead` path is unsafe for hostile-length inputs: some
+    /// containers (notably `DCI_LOG_MASKS` 0x100 / `DCI_EVENT_MASKS` 0x200)
+    /// store mask-table data where `num_data` lives, so the derived parser
+    /// read a garbage count and overflowed the `Vec` capacity (panic). We
+    /// parse incrementally, capping the entry count and each item length by
+    /// the bytes actually remaining, and skipping any leading remote token.
+    pub fn parse(buf: &[u8]) -> Result<Self, deku::DekuError> {
+        use deku::DekuError;
+        const W: usize = std::mem::size_of::<u32>();
+
+        if buf.len() < 2 * W {
+            return Err(DekuError::Incomplete(deku::error::NeedSize::new(
+                (2 * W) * 8,
+            )));
+        }
+
+        let dt = u32::from_le_bytes(buf[0..W].try_into().unwrap());
+        let data_type = if dt == 32 { DataType::UserSpace } else { DataType::Other(dt) };
+
+        let num_messages = u32::from_le_bytes(buf[W..2 * W].try_into().unwrap());
+        // A message entry is at least its own `u32` length prefix, so the
+        // count can never exceed the remaining buffer divided by 4.
+        let max_messages = ((buf.len() - 2 * W) / W) as u32;
+        let num_messages = num_messages.min(max_messages);
+
+        let mut off = 2 * W;
+        let mut messages = Vec::with_capacity(num_messages as usize);
+        for _ in 0..num_messages {
+            if off + W > buf.len() {
+                break;
+            }
+            let mut word = u32::from_le_bytes(buf[off..off + W].try_into().unwrap());
+            off += W;
+
+            // A leading remote_token (a small negative int, e.g. -1/-2/-5 for
+            // the modem procs) precedes the real length on remote-proc items.
+            if word >= REMOTE_TOKEN_MIN {
+                if off + W > buf.len() {
+                    break;
+                }
+                word = u32::from_le_bytes(buf[off..off + W].try_into().unwrap());
+                off += W;
+            }
+
+            let len = (word as usize).min(buf.len() - off);
+            let data = buf[off..off + len].to_vec();
+            off += len;
+            messages.push(HdlcEncapsulatedMessage {
+                len: len as u32,
+                data,
+            });
+        }
+
+        Ok(MessagesContainer {
+            data_type,
+            num_messages,
+            messages,
+        })
+    }
+
     pub fn messages(&self) -> Vec<Result<Message, DiagParsingError>> {
         let mut result = Vec::new();
         for msg in &self.messages {
@@ -216,4 +288,68 @@ pub fn build_log_mask_request(
         log_mask_bitsize,
         log_mask,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u32s(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn proc0_container_single_item() {
+        // [dt=0x20][num=1][len=3]["abc"]
+        let mut buf = u32s(&[0x20, 1, 3]);
+        buf.extend_from_slice(b"abc");
+        let c = MessagesContainer::parse(&buf).unwrap();
+        assert_eq!(c.data_type, DataType::UserSpace);
+        assert_eq!(c.num_messages, 1);
+        assert_eq!(c.messages.len(), 1);
+        assert_eq!(&c.messages[0].data[..], b"abc");
+    }
+
+    #[test]
+    fn remote_item_with_token_is_stripped() {
+        // [dt=0x20][num=1][remote_token=0xFFFFFFFF][len=3]["abc"]
+        let mut buf = u32s(&[0x20, 1, 0xFFFF_FFFF, 3]);
+        buf.extend_from_slice(b"abc");
+        let c = MessagesContainer::parse(&buf).unwrap();
+        assert_eq!(c.messages.len(), 1);
+        assert_eq!(&c.messages[0].data[..], b"abc");
+    }
+
+    #[test]
+    fn hostile_count_does_not_panic() {
+        // 0x100 DCI_LOG_MASKS container: 8232 bytes of mask data — the word
+        // after data_type is mask data, not a real message count. The old
+        // derived parser read it as num_messages and overflowed Vec capacity.
+        let mut buf = u32s(&[0x100, 0xFFFF_FFFF]);
+        buf.extend_from_slice(&vec![0xAAu8; 8232]);
+        let c = MessagesContainer::parse(&buf);
+        assert!(c.is_ok());
+        let c = c.unwrap();
+        assert_eq!(c.data_type, DataType::Other(0x100));
+        // count is capped to what the buffer can hold, so no huge allocation.
+        assert!(c.messages.len() <= buf.len() / 4);
+    }
+
+    #[test]
+    fn short_buffer_is_incomplete() {
+        let buf = u32s(&[0x20]);
+        assert!(MessagesContainer::parse(&buf).is_err());
+    }
+
+    #[test]
+    fn item_len_is_bounded_to_buffer() {
+        // [dt=0x20][num=1][len=0x00FFFFFF][...] — len exceeds the buffer but
+        // is below the remote-token threshold, so it is treated as a length
+        // and must be clamped rather than over-read.
+        let mut buf = u32s(&[0x20, 1, 0x00FF_FFFF]);
+        buf.extend_from_slice(&[1, 2, 3]);
+        let c = MessagesContainer::parse(&buf).unwrap();
+        // len is clamped to remaining bytes, never over-read.
+        assert_eq!(c.messages[0].data.len(), 3);
+    }
 }
