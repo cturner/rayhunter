@@ -131,7 +131,11 @@ impl MessagesContainer {
         }
 
         let dt = u32::from_le_bytes(buf[0..W].try_into().unwrap());
-        let data_type = if dt == 32 { DataType::UserSpace } else { DataType::Other(dt) };
+        let data_type = if dt == 32 {
+            DataType::UserSpace
+        } else {
+            DataType::Other(dt)
+        };
 
         let num_messages = u32::from_le_bytes(buf[W..2 * W].try_into().unwrap());
         // A message entry is at least its own `u32` length prefix, so the

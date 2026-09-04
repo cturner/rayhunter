@@ -93,7 +93,8 @@ pub const EFS_OPEN: u16 = 2;
 pub const EFS_CLOSE: u16 = 3;
 pub const EFS_READ: u16 = 4;
 pub const EFS_WRITE: u16 = 5;
-pub const EFS_UNLINK: u16 = 8;pub const EFS_MKDIR: u16 = 9;
+pub const EFS_UNLINK: u16 = 8;
+pub const EFS_MKDIR: u16 = 9;
 pub const EFS_OPENDIR: u16 = 11;
 pub const EFS_READDIR: u16 = 12;
 pub const EFS_CLOSEDIR: u16 = 13;
@@ -150,14 +151,7 @@ impl QrtrDiag {
     /// diag_pkt_header_t + payload, HDLC-encapsulated by `hdlc_encapsulate`.
     pub fn send(&self, data: &[u8]) -> io::Result<usize> {
         // SAFETY: send() over a connected QRTR socket; `data` is a valid slice.
-        let n = unsafe {
-            libc::send(
-                self.fd,
-                data.as_ptr() as *const libc::c_void,
-                data.len(),
-                0,
-            )
-        };
+        let n = unsafe { libc::send(self.fd, data.as_ptr() as *const libc::c_void, data.len(), 0) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -196,14 +190,7 @@ impl QrtrDiag {
         }
 
         // SAFETY: recv() over connected socket; buf fully writable.
-        let n = unsafe {
-            libc::recv(
-                self.fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                0,
-            )
-        };
+        let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -237,16 +224,23 @@ impl QrtrDiag {
             let raw = &buf[..n];
             last_raw = raw.to_vec();
             if req[2] == EFS_READ as u8 || req[2] == EFS_WRITE as u8 {
-                eprintln!("efs2_roundtrip op=0x{:02x} full raw n={} hex={}", req[2], n, raw.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+                eprintln!(
+                    "efs2_roundtrip op=0x{:02x} full raw n={} hex={}",
+                    req[2],
+                    n,
+                    raw.iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
             }
             // The CMD-channel response has a QRTR/HDLC wrapper (`02 00 len 7e …`)
             // whose interior is NOT CRC-signed. Rather than fight the framing,
             // scan for the echoed EFS2 header `4B 13 <op>` and return the bytes
             // from that point (the opcode echo + response fields).
-            let Some(idx) = raw
-                .windows(3)
-                .position(|w| w[0] == DIAG_CMD_DIAG_SUBSYS && w[1] == DIAG_SUBSYS_FS && w[2] == req[2])
-            else {
+            let Some(idx) = raw.windows(3).position(|w| {
+                w[0] == DIAG_CMD_DIAG_SUBSYS && w[1] == DIAG_SUBSYS_FS && w[2] == req[2]
+            }) else {
                 // also try de-escaping the 7e..7e frame for a CRC-signed payload
                 if let (Some(s), Some(e)) = (
                     raw.iter().position(|&b| b == 0x7e),
@@ -254,7 +248,10 @@ impl QrtrDiag {
                 ) {
                     if e > s {
                         if let Ok(p) = hdlc_decapsulate(&raw[s..=e], &CRC_CCITT) {
-                            if p.len() >= 4 && p[0] == DIAG_CMD_DIAG_SUBSYS && p[1] == DIAG_SUBSYS_FS {
+                            if p.len() >= 4
+                                && p[0] == DIAG_CMD_DIAG_SUBSYS
+                                && p[1] == DIAG_SUBSYS_FS
+                            {
                                 return Some(p);
                             }
                         }
@@ -264,7 +261,15 @@ impl QrtrDiag {
             };
             return Some(raw[idx..].to_vec());
         }
-        eprintln!("efs2_roundtrip: no match for op=0x{:02x}; last_raw={}", req[2], last_raw.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+        eprintln!(
+            "efs2_roundtrip: no match for op=0x{:02x}; last_raw={}",
+            req[2],
+            last_raw
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         None
     }
     pub fn efs2_hello(&self) -> Option<i32> {
@@ -313,7 +318,14 @@ impl QrtrDiag {
     /// data@20.
     pub fn efs2_read(&self, fd: i32, size: u32, offset: u32) -> Option<(i32, i32, Vec<u8>)> {
         let p = self.efs2_roundtrip(&build_efs_read(fd, size, offset))?;
-        eprintln!("efs2_read resp len={} hex={}", p.len(), p.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+        eprintln!(
+            "efs2_read resp len={} hex={}",
+            p.len(),
+            p.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         if p.len() < 20 {
             return None;
         }
@@ -346,7 +358,9 @@ impl QrtrDiag {
         if err != 0 && size < 0 {
             return Err(format!("stat err={err}"));
         }
-        let (fd, err) = self.efs2_open(path, EFS_O_RDONLY, 0).ok_or("open no response")?;
+        let (fd, err) = self
+            .efs2_open(path, EFS_O_RDONLY, 0)
+            .ok_or("open no response")?;
         if err != 0 || fd < 0 {
             return Err(format!("open err={err} fd={fd}"));
         }
@@ -354,7 +368,11 @@ impl QrtrDiag {
         let mut off = 0u32;
         let total = if size > 0 { size as u32 } else { 4096u32 };
         while (off as i32) < size.max(0) || size == 0 {
-            let chunk = if size > 0 { (total - off).min(1024) } else { 1024 };
+            let chunk = if size > 0 {
+                (total - off).min(1024)
+            } else {
+                1024
+            };
             if chunk == 0 {
                 break;
             }
@@ -408,14 +426,28 @@ impl QrtrDiag {
         let p = self.efs2_roundtrip(&build_efs_get_item(path, 0))?;
         // Response: [4B 13 27 00] + ... + data. The item length/count precede
         // the payload; return the trailing bytes as the raw item body.
-        eprintln!("efs2_get_item resp len={} hex={}", p.len(), p.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+        eprintln!(
+            "efs2_get_item resp len={} hex={}",
+            p.len(),
+            p.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         Some(p[4..].to_vec())
     }
 
     /// Write an NV item file via EfsPut (opcode 38). Returns bytes written.
     pub fn efs2_put_item(&self, path: &str, data: &[u8]) -> Option<i32> {
         let p = self.efs2_roundtrip(&build_efs_put_item(path, 0, 0o777, data))?;
-        eprintln!("efs2_put_item resp len={} hex={}", p.len(), p.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+        eprintln!(
+            "efs2_put_item resp len={} hex={}",
+            p.len(),
+            p.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         // Response: [4B 13 26 00][perm(i16) err(i16) written(i16)]
         if p.len() < 10 {
             return None;
