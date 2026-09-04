@@ -34,6 +34,18 @@ pub struct RequestContainer {
 pub enum Request {
     #[deku(id = "115")]
     LogConfig(LogConfigRequest),
+
+    // DIAG_CMD_DIAG_SUBSYS (0x4B) / DIAG_SS_DIAG (0x12) / DIAG_CMD_OP_HDLC_DISABLE (0x218).
+    // The 4-byte diag_pkt_header_t encodes as a single little-endian u32:
+    //   cmd_code(0x4B) | subsys_id(0x12)<<8 | subsys_cmd_code(0x218)<<16
+    // = 0x0218124B, i.e. bytes 4B 12 18 02. No trailing payload.
+    //
+    // Newer Qualcomm diag drivers (4.14/4.19, X55-class over MHI/PCIe) HDLC
+    // encode responses by default (diagfwd.c encode_rsp_and_send). Sending this
+    // switches the session to the plain 0x7e diag_pkt_frame_t framing
+    // (pack_rsp_and_send) that rayhunter/QCSuper know how to parse.
+    #[deku(id = "0x0218124B")]
+    HdlcDisable,
 }
 
 #[derive(Debug, Clone, PartialEq, DekuWrite)]

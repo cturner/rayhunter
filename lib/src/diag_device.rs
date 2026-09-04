@@ -1,6 +1,7 @@
 use crate::diag::{
     CRC_CCITT, DataType, DiagParsingError, LogConfigRequest, LogConfigResponse, Message,
     MessagesContainer, Request, RequestContainer, ResponsePayload, build_log_mask_request,
+    qrtr::{self, QrtrDiag},
 };
 use crate::hdlc::hdlc_encapsulate;
 use crate::{Device, log_codes};
@@ -91,6 +92,18 @@ pub struct DiagDevice {
     file: File,
     read_buf: Vec<u8>,
     use_mdm: i32,
+    // True on X55-class devices (MHI diag bridge) where the kernel diag
+    // driver performs HDLC framing for modem-bound userspace writes itself
+    // (diag_user_process_userspace_data -> diag_send_raw_data_remote ->
+    // diagfwd_bridge_write(driver->hdlc_encode_buf, ...)). When set,
+    // write_request sends raw diag payloads — pre-encoding produced
+    // doubly-encoded frames the modem silently dropped.
+    kernel_hdlc: bool,
+    // QRTR transport to the modem diag command service (node 3, port 14). Only
+    // present on OrbicR500L5; it is the sole path capable of programming the
+    // modem's DCI/data channel because the /dev/diag chardev drops modem-bound
+    // writes while logging_mode==USB and no cable is attached.
+    qrtr: Option<QrtrDiag>,
 }
 
 impl DiagDevice {
@@ -148,10 +161,27 @@ impl DiagDevice {
         enable_frame_readwrite(fd, MEMORY_DEVICE_MODE, configured_device)?;
         let use_mdm = determine_use_mdm(fd)?;
 
+        // On the Orbic R500L5 the chardev cannot reach the modem data plane
+        // (USB-mode drop); establish the QRTR transport instead. Failure here
+        // is non-fatal so other devices still initialize normally.
+        let qrtr = if configured_device == &Device::OrbicR500L5 {
+            match QrtrDiag::connect(qrtr::MODEM_NODE, qrtr::MODEM_DIAG_CMD_PORT) {
+                Ok(q) => Some(q),
+                Err(e) => {
+                    info!("QRTR diag transport unavailable (continuing chardev-only): {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(DiagDevice {
             read_buf: vec![0; BUFFER_LEN],
             file: diag_file,
             use_mdm,
+            kernel_hdlc: configured_device == &Device::OrbicR500L5,
+            qrtr,
         })
     }
 
@@ -181,19 +211,29 @@ impl DiagDevice {
             &self.read_buf[0..bytes_read]
         );
 
-        match MessagesContainer::from_bytes((&self.read_buf[0..bytes_read], 0)) {
-            Ok((_, container)) => Ok(container),
+        match MessagesContainer::parse(&self.read_buf[0..bytes_read]) {
+            Ok(container) => Ok(container),
             Err(err) => Err(DiagDeviceError::ParseMessagesContainerError(err)),
         }
     }
 
     async fn write_request(&mut self, req: &Request) -> DiagResult<()> {
         let req_bytes = &req.to_bytes().expect("Failed to serialize Request");
+        // X55 kernels HDLC-encode modem-bound userspace writes themselves;
+        // vendor libdiag clients (decompiled from the device) memcpy the diag
+        // payload verbatim and let the driver frame it. On those devices we
+        // must NOT pre-encapsulate, or the modem receives doubly-encoded
+        // frames and silently drops them (write rc=0, no response, ever).
+        let request_payload = if self.kernel_hdlc {
+            req_bytes.clone()
+        } else {
+            hdlc_encapsulate(req_bytes, &CRC_CCITT)
+        };
         let buf = RequestContainer {
             data_type: DataType::UserSpace,
             use_mdm: self.use_mdm > 0,
             mdm_field: -1,
-            hdlc_encapsulated_request: hdlc_encapsulate(req_bytes, &CRC_CCITT),
+            hdlc_encapsulated_request: request_payload,
         }
         .to_bytes()
         .expect("Failed to serialize RequestContainer");
@@ -222,6 +262,29 @@ impl DiagDevice {
             }
             return Ok(container.messages());
         }
+    }
+
+    async fn disable_hdlc(&mut self) -> DiagResult<()> {
+        if self.kernel_hdlc {
+            // No-op on the X55/4.14 diag driver: the in-band HdlcDisable
+            // command is not intercepted by this kernel (the only HDLC
+            // control is DIAG_IOCTL_HDLC_TOGGLE=0x26, and mode switches
+            // reset the flag anyway). With raw writes, responses arrive
+            // kernel-HDLC-encoded in 0x20 containers and are decoded by
+            // hdlc_decapsulate in diag/mod.rs. Leave the session untouched.
+            return Ok(());
+        }
+        // Tell the diag driver to stop HDLC-encoding responses for this
+        // session. On X55-class devices (MHI diag bridge) responses are full
+        // HDLC-encoded by default, which rayhunter's classic parser can't
+        // decode. The driver acks with a 4-byte response and flips
+        // hdlc_disabled for the session, switching to the plain 0x7e framing.
+        // The response to this request is delivered as a DIAG_SUBSYS (0x4B)
+        // response; we don't need to parse it, just drain it.
+        let req = Request::HdlcDisable;
+        self.write_request(&req).await?;
+        let _ = self.read_response().await?;
+        Ok(())
     }
 
     async fn retrieve_id_ranges(&mut self) -> DiagResult<[u32; 16]> {
@@ -281,6 +344,15 @@ impl DiagDevice {
 
     pub async fn config_logs(&mut self) -> DiagResult<()> {
         info!("retrieving diag logging capabilities...");
+
+        // On the Orbic R500L5, first flip the modem's DCI auth flag over QRTR so
+        // the DCI/data channel (and thus 0x10 log frames) can come up. This is a
+        // no-op on other devices and when the QRTR transport is unavailable.
+        self.enable_dci_over_qrtr().await?;
+
+        // X55 / MHI diag drivers HDLC-encode responses by default; disable
+        // that so the responses parse as classic 0x7e-framed messages.
+        self.disable_hdlc().await?;
         let log_mask_sizes = self.retrieve_id_ranges().await?;
 
         for (log_type, &log_mask_bitsize) in log_mask_sizes.iter().enumerate() {
@@ -288,6 +360,67 @@ impl DiagDevice {
                 self.set_log_mask(log_type as u32, log_mask_bitsize).await?;
                 info!("enabled logging for log type {log_type}");
             }
+        }
+
+        Ok(())
+    }
+
+    /// Read an EFS item from the modem over the QRTR diag command channel, or
+    /// return None when no QRTR transport is available (other devices).
+    pub async fn efs_read(&self, path: &str) -> DiagResult<Option<Vec<u8>>> {
+        let Some(qrtr) = &self.qrtr else {
+            return Ok(None);
+        };
+        match qrtr.efs2_read_file(path) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) => {
+                info!("efs2 read {path} failed: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Write an EFS item to the modem over the QRTR diag command channel.
+    /// Returns true if the write was issued (QRTR transport present).
+    pub async fn efs_write(&self, path: &str, value: &[u8]) -> DiagResult<bool> {
+        let Some(qrtr) = &self.qrtr else {
+            return Ok(false);
+        };
+        match qrtr.efs2_write_file(path, value) {
+            Ok(n) => {
+                info!("efs2 wrote {path} ({n} bytes)");
+                Ok(true)
+            }
+            Err(e) => {
+                info!("efs2 write {path} failed: {e}");
+                Ok(false)
+            }
+        }
+    }
+
+    /// Flip the modem's DCI auth flag so the DCI/data channel can open. Reads
+    /// the current value, writes "0" if non-zero, then re-reads to confirm.
+    async fn enable_dci_over_qrtr(&mut self) -> DiagResult<()> {
+        if self.qrtr.is_none() {
+            return Ok(());
+        }
+        info!("probing modem DCI auth flag over QRTR...");
+
+        let before = self.efs_read(qrtr::DCI_DISABLE_NV_PATH).await?;
+        match &before {
+            Some(b) => info!("DCI_disable (NV) current value: {:?}", b),
+            None => info!("DCI_disable (NV) not readable"),
+        }
+
+        // Write "0" to both the NV item and the .conf so the modem's efs_get()
+        // sees DCI as enabled regardless of which path it consults.
+        self.efs_write(qrtr::DCI_DISABLE_NV_PATH, b"0").await?;
+        self.efs_write(qrtr::DCI_DISABLE_CONF_PATH, b"0").await?;
+
+        let after = self.efs_read(qrtr::DCI_DISABLE_NV_PATH).await?;
+        match &after {
+            Some(a) => info!("DCI_disable (NV) after write: {:?}", a),
+            None => info!("DCI_disable (NV) still not readable after write"),
         }
 
         Ok(())
@@ -337,60 +470,63 @@ const _: () = assert!(std::mem::size_of::<DiagLoggingModeParamX55>() == 24);
 // DIAG_CON_* peripheral bit masks from the X55-era diagchar.h
 const DIAG_CON_APSS: u32 = 0x01;
 const DIAG_CON_MPSS: u32 = 0x02;
-const DIAG_CON_ALL: u32 = 0xff;
 
-// Candidate (peripheral_mask, device_mask) pairs to probe on X55. device_mask
-// is a bitmask of MD devices (procs) in the kernel, not peripherals; bit 0 =
-// proc 0. diag_switch_logging_proc() returns on the first failing proc, so
-// narrower device masks are tried before wider ones. Untested until hardware
-// is available -- the info! log line tells us which candidate wins.
-fn x55_probe_params(mode: u32) -> Vec<DiagLoggingModeParamX55> {
-    let mk = |peripheral_mask: u32, device_mask: i32| DiagLoggingModeParamX55 {
-        req_mode: mode,
-        peripheral_mask,
-        pd_mask: 0,
-        mode_param: 0,
-        diag_id: 0,
-        pd_val: 0,
-        reserved: 0,
-        peripheral: -1,
-        device_mask,
-    };
-    vec![
-        mk(DIAG_CON_APSS | DIAG_CON_MPSS, 1),
-        mk(DIAG_CON_ALL, 1),
-        mk(DIAG_CON_APSS | DIAG_CON_MPSS, 0x3),
-        mk(DIAG_CON_MPSS, 1),
-        mk(DIAG_CON_ALL, -1),
-    ]
-}
-
+// On the R500L5 BOTH procs must be switched to MEMORY_DEVICE mode, and the
+// switch must happen as two sequential per-proc ioctls on one fd:
+//
+//  * A combined multi-proc switch (device_mask=0x3) fails on this driver:
+//    diag_switch_logging iterates procs and proc 1's re-translation of the
+//    already-switched proc 0 returns -EINVAL, failing the whole ioctl.
+//  * Writes to the modem carry token=-1 -> target proc 1; diagchar_write
+//    drops them with -EIO while logging_mode[1] == DIAG_USB_MODE and no USB
+//    cable is attached. So proc 1 must leave USB mode.
+//  * Command *responses* (both APSS-local answers and modem answers forwarded
+//    over the MHI bridge) are routed through diag_mux_write(DIAG_LOCAL_PROC)
+//    and only reach the /dev/diag read queue if mux_mask[0] covers the
+//    response's peripheral bit — APPS_DATA (bit 7, needs DIAG_CON_APSS) for
+//    local responses and PERIPHERAL_MODEM (bit 0, needs DIAG_CON_MPSS) for
+//    modem-forwarded ones. So proc 0 must be switched with pm=APSS|MPSS.
+//  * Locally-addressed command writes are rejected with -EINVAL unless the
+//    writing pid owns an MD session, and buffers only wake the pid that owns
+//    the (proc, peripheral) session. The session is created as a side effect
+//    of the switch ioctl, so the switch must be done by rayhunter itself, in
+//    the process that will read.
+//
+// This exact sequence was verified on-device with diagprobe seq2 0x3: after
+// both switches, logging mode is MULTI(3) with session mask 0x81
+// (APPS_DATA|MODEM) on both procs.
 fn enable_frame_readwrite_x55(fd: i32, mode: u32) -> DiagResult<()> {
     unsafe {
-        for params in x55_probe_params(mode) {
-            let mut params = params;
-            let ret = libc::ioctl(
+        for device_mask in [0x1, 0x2] {
+            let mut params = DiagLoggingModeParamX55 {
+                req_mode: mode,
+                peripheral_mask: DIAG_CON_APSS | DIAG_CON_MPSS,
+                pd_mask: 0,
+                mode_param: 0,
+                diag_id: 0,
+                pd_val: 0,
+                reserved: 0,
+                peripheral: -1,
+                device_mask,
+            };
+            if libc::ioctl(
                 fd,
                 DIAG_IOCTL_SWITCH_LOGGING,
                 &mut params as *mut DiagLoggingModeParamX55,
-            );
-            if ret == 0 {
-                info!(
-                    "switched diag logging mode (X55 params): req_mode={mode} peripheral_mask={:#x} device_mask={:#x}",
-                    params.peripheral_mask, params.device_mask
-                );
-                return Ok(());
+            ) < 0
+            {
+                let err = std::io::Error::last_os_error();
+                return Err(DiagDeviceError::InitializationFailed(format!(
+                    "DIAG_IOCTL_SWITCH_LOGGING failed for device_mask={device_mask:#x}: {err}"
+                )));
             }
-            let err = std::io::Error::last_os_error();
-            debug!(
-                "X55 switch_logging attempt failed (peripheral_mask={:#x} device_mask={:#x}): {err}",
+            info!(
+                "switched diag logging mode (X55 sequential): req_mode={mode} peripheral_mask={:#x} device_mask={:#x}",
                 params.peripheral_mask, params.device_mask
             );
         }
     }
-    Err(DiagDeviceError::InitializationFailed(
-        "DIAG_IOCTL_SWITCH_LOGGING ioctl failed for all X55 parameter candidates".to_string(),
-    ))
+    Ok(())
 }
 
 // Triggers the diag device's debug logging mode
