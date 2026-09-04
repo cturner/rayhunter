@@ -9,6 +9,8 @@ use thiserror::Error;
 
 pub mod diaglog;
 
+pub mod qrtr;
+
 use diaglog::{LogBody, Timestamp};
 
 pub const MESSAGE_TERMINATOR: u8 = 0x7e;
