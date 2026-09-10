@@ -41,6 +41,8 @@ pub const LOG_LTE_ML1_MAC_RAR_MSG2_REPORT: u32 = 0xb168;
 pub const LOG_LTE_MAC_RACH_RESPONSE_C: u32 = 0xb062;
 pub const LOG_LTE_MAC_DL: u32 = 0xb063;
 pub const LOG_LTE_MAC_UL: u32 = 0xb064;
+// Qualcomm LL1 serving-cell timing log (SDX65 uses byte-aligned version 0xA1)
+pub const LOG_LTE_LL1_SERVING_CELL_TIMING_C: u32 = 0xb114;
 pub const LOG_LTE_NAS_ESM_OTA_IN_MSG_LOG_C: u32 = 0xb0e2;
 pub const LOG_LTE_NAS_ESM_OTA_OUT_MSG_LOG_C: u32 = 0xb0e3;
 pub const LOG_LTE_NAS_EMM_OTA_IN_MSG_LOG_C: u32 = 0xb0ec;

@@ -1,6 +1,7 @@
 use crate::diag::{
     CRC_CCITT, DataType, DiagParsingError, LogConfigRequest, LogConfigResponse, Message,
     MessagesContainer, Request, RequestContainer, ResponsePayload, build_log_mask_request,
+    dci::DiagSocket,
     qrtr::{self, QrtrDiag},
 };
 use crate::hdlc::hdlc_encapsulate;
@@ -8,7 +9,7 @@ use crate::{Device, log_codes};
 
 use deku::prelude::*;
 use futures::TryStream;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
@@ -41,7 +42,7 @@ pub enum DiagDeviceError {
     ParseMessagesContainerError(deku::DekuError),
 }
 
-pub const LOG_CODES_FOR_RAW_PACKET_LOGGING: [u32; 17] = [
+pub const LOG_CODES_FOR_RAW_PACKET_LOGGING: [u32; 14] = [
     // Layer 2:
     log_codes::LOG_GPRS_MAC_SIGNALLING_MESSAGE_C,
     // Layer 3:
@@ -62,9 +63,13 @@ pub const LOG_CODES_FOR_RAW_PACKET_LOGGING: [u32; 17] = [
     log_codes::LOG_LTE_ML1_NEIGHBOR_MEAS,
     // LTE MAC Random Access Channel response: contains Timing Advance
     log_codes::LOG_LTE_MAC_RACH_RESPONSE_C,
-    log_codes::LOG_LTE_MAC_DL,
-    log_codes::LOG_LTE_MAC_UL,
-    0xb114, // maybe timing advance related?
+    // 0xb114 (LTE LL1 serving cell timing) and 0xb063/0xb064 (LTE MAC DL/UL)
+    // deliberately masked: their live SDX65 byte layouts differ from the
+    // offline-reversed formats and produce a parse-error skip per record,
+    // flooding the ndjson. 0xb114 in particular emits version 0xA1 records whose
+    // `inner_length` under-counts by up to 2 bytes on live DCI capture, yielding
+    // "truncated records" skips (~1400 per short capture). Re-enable only after
+    // the live truncation is resolved.
 ];
 
 const BUFFER_LEN: usize = 1024 * 1024 * 10;
@@ -88,16 +93,37 @@ const DIAG_IOCTL_SWITCH_LOGGING: u64 = 7;
 #[cfg(all(not(target_env = "musl"), target_arch = "aarch64"))]
 const DIAG_IOCTL_SWITCH_LOGGING: u64 = 7;
 
+/// The concrete I/O path a [`DiagDevice`] reads/writes diag traffic over.
+///
+/// Classic devices expose a `/dev/diag` character device and speak the
+/// `RequestContainer`-wrapped protocol their kernel driver expects. The
+/// Netgear MR6500 (SDX65) has no `/dev/diag`; its live log stream is delivered
+/// over the diag-router AF_UNIX DCI socket.
+enum Transport {
+    Chardev {
+        file: File,
+        use_mdm: i32,
+    },
+    /// DCI client over the diag-router AF_UNIX `SOCK_SEQPACKET` socket. This is
+    /// the only path that actually delivers the live modem log stream on SDX65:
+    /// raw QRTR DATA (node 2/16412) is gated behind diag-router's DCI session,
+    /// so a client must DCI-register, arm the stream, and program the per-client
+    /// mask via `diag_log_stream_config` (0x40) with u16 log codes.
+    Dci {
+        sock: DiagSocket,
+    },
+}
+
 pub struct DiagDevice {
-    file: File,
+    transport: Transport,
     read_buf: Vec<u8>,
-    use_mdm: i32,
     // True on X55-class devices (MHI diag bridge) where the kernel diag
     // driver performs HDLC framing for modem-bound userspace writes itself
     // (diag_user_process_userspace_data -> diag_send_raw_data_remote ->
     // diagfwd_bridge_write(driver->hdlc_encode_buf, ...)). When set,
     // write_request sends raw diag payloads — pre-encoding produced
-    // doubly-encoded frames the modem silently dropped.
+    // doubly-encoded frames the modem silently dropped. Only meaningful for
+    // the Chardev transport.
     kernel_hdlc: bool,
     // QRTR transport to the modem diag command service (node 3, port 14). Only
     // present on OrbicR500L5; it is the sole path capable of programming the
@@ -150,6 +176,12 @@ impl DiagDevice {
     }
 
     async fn try_new(configured_device: &Device) -> DiagResult<Self> {
+        // The MR6500 (SDX65) has no /dev/diag; its live log stream is delivered
+        // over the diag-router AF_UNIX DCI socket (raw QRTR DATA is DCI-gated).
+        if *configured_device == Device::Mr6500 {
+            return Self::try_new_dci().await;
+        }
+
         let diag_file = File::options()
             .read(true)
             .write(true)
@@ -178,10 +210,28 @@ impl DiagDevice {
 
         Ok(DiagDevice {
             read_buf: vec![0; BUFFER_LEN],
-            file: diag_file,
-            use_mdm,
+            transport: Transport::Chardev {
+                file: diag_file,
+                use_mdm,
+            },
             kernel_hdlc: configured_device == &Device::OrbicR500L5,
             qrtr,
+        })
+    }
+
+    /// Initialize the DCI-socket Mr6500 transport: connect the diag-router
+    /// `SOCK_SEQPACKET` socket and run the DCI register + stream-init handshake.
+    async fn try_new_dci() -> DiagResult<Self> {
+        let sock = tokio::task::spawn_blocking(DiagSocket::register)
+            .await
+            .map_err(|e| DiagDeviceError::InitializationFailed(format!("DCI spawn join: {e}")))?
+            .map_err(|e| DiagDeviceError::InitializationFailed(format!("DCI register: {e}")))?;
+
+        Ok(DiagDevice {
+            read_buf: vec![0; BUFFER_LEN],
+            transport: Transport::Dci { sock },
+            kernel_hdlc: false,
+            qrtr: None,
         })
     }
 
@@ -195,61 +245,102 @@ impl DiagDevice {
     }
 
     async fn get_next_messages_container(&mut self) -> Result<MessagesContainer, DiagDeviceError> {
-        let mut bytes_read = 0;
-        // TP-Link M7350 sometimes sends too small messages, we need to be able to deal with short reads.
-        while bytes_read <= 8 {
-            bytes_read = self
-                .file
-                .read(&mut self.read_buf)
+        match &mut self.transport {
+            Transport::Chardev { file, .. } => {
+                let mut bytes_read = 0;
+                // TP-Link M7350 sometimes sends too small messages, we need to be able to deal with short reads.
+                while bytes_read <= 8 {
+                    bytes_read = file
+                        .read(&mut self.read_buf)
+                        .await
+                        .map_err(DiagDeviceError::DeviceReadFailed)?;
+                }
+
+                debug!(
+                    "Parsing messages container size = {:?} [{:?}]",
+                    bytes_read,
+                    &self.read_buf[0..bytes_read]
+                );
+
+                match MessagesContainer::parse(&self.read_buf[0..bytes_read]) {
+                    Ok(container) => Ok(container),
+                    Err(err) => Err(DiagDeviceError::ParseMessagesContainerError(err)),
+                }
+            }
+            Transport::Dci { sock } => {
+                // DCI delivers one `SOCK_SEQPACKET` record per data message: a
+                // 28-byte DCI envelope followed by one or more `[u16 len][u16
+                // code][body]` diag logs. Block (no timeout) on the next record,
+                // run the blocking read on a dedicated thread, then rebuild the
+                // record into HDLC-encapsulated `Message::Log` entries.
+                let sock = sock.clone();
+                let buf = std::mem::take(&mut self.read_buf);
+                let (buf, n) = tokio::task::spawn_blocking(move || {
+                    let mut buf = buf;
+                    let n = sock.read_record(&mut buf, Duration::from_secs(0));
+                    (buf, n)
+                })
                 .await
-                .map_err(DiagDeviceError::DeviceReadFailed)?;
-        }
+                .map_err(|e| DiagDeviceError::DeviceReadFailed(std::io::Error::other(e)))?;
+                let n = n.map_err(DiagDeviceError::DeviceReadFailed)?;
+                self.read_buf = buf;
 
-        debug!(
-            "Parsing messages container size = {:?} [{:?}]",
-            bytes_read,
-            &self.read_buf[0..bytes_read]
-        );
-
-        match MessagesContainer::parse(&self.read_buf[0..bytes_read]) {
-            Ok(container) => Ok(container),
-            Err(err) => Err(DiagDeviceError::ParseMessagesContainerError(err)),
+                let messages = DiagSocket::record_to_messages(&self.read_buf[..n]);
+                Ok(MessagesContainer {
+                    data_type: DataType::UserSpace,
+                    num_messages: messages.len() as u32,
+                    messages,
+                })
+            }
         }
     }
 
     async fn write_request(&mut self, req: &Request) -> DiagResult<()> {
         let req_bytes = &req.to_bytes().expect("Failed to serialize Request");
-        // X55 kernels HDLC-encode modem-bound userspace writes themselves;
-        // vendor libdiag clients (decompiled from the device) memcpy the diag
-        // payload verbatim and let the driver frame it. On those devices we
-        // must NOT pre-encapsulate, or the modem receives doubly-encoded
-        // frames and silently drops them (write rc=0, no response, ever).
-        let request_payload = if self.kernel_hdlc {
-            req_bytes.clone()
-        } else {
-            hdlc_encapsulate(req_bytes, &CRC_CCITT)
-        };
-        let buf = RequestContainer {
-            data_type: DataType::UserSpace,
-            use_mdm: self.use_mdm > 0,
-            mdm_field: -1,
-            hdlc_encapsulated_request: request_payload,
-        }
-        .to_bytes()
-        .expect("Failed to serialize RequestContainer");
-        if let Err(err) = self.file.write(&buf).await {
-            // For reasons I don't entirely understand, calls to write(2) on
-            // /dev/diag always return 0 bytes written, though the written
-            // requests end up being interpreted. As such, we're not concerned
-            // about WriteZero errors
-            if err.kind() != ErrorKind::WriteZero {
-                return Err(DiagDeviceError::DeviceWriteFailed(err));
+
+        match &mut self.transport {
+            Transport::Chardev { file, use_mdm, .. } => {
+                // X55 kernels HDLC-encode modem-bound userspace writes themselves;
+                // vendor libdiag clients (decompiled from the device) memcpy the diag
+                // payload verbatim and let the driver frame it. On those devices we
+                // must NOT pre-encapsulate, or the modem receives doubly-encoded
+                // frames and silently drops them (write rc=0, no response, ever).
+                let request_payload = if self.kernel_hdlc {
+                    req_bytes.clone()
+                } else {
+                    hdlc_encapsulate(req_bytes, &CRC_CCITT)
+                };
+                let buf = RequestContainer {
+                    data_type: DataType::UserSpace,
+                    use_mdm: *use_mdm > 0,
+                    mdm_field: -1,
+                    hdlc_encapsulated_request: request_payload,
+                }
+                .to_bytes()
+                .expect("Failed to serialize RequestContainer");
+                if let Err(err) = file.write(&buf).await {
+                    // For reasons I don't entirely understand, calls to write(2) on
+                    // /dev/diag always return 0 bytes written, though the written
+                    // requests end up being interpreted. As such, we're not concerned
+                    // about WriteZero errors
+                    if err.kind() != ErrorKind::WriteZero {
+                        return Err(DiagDeviceError::DeviceWriteFailed(err));
+                    }
+                }
+                if let Err(err) = file.flush().await
+                    && err.kind() != ErrorKind::WriteZero
+                {
+                    return Err(DiagDeviceError::DeviceWriteFailed(err));
+                }
             }
-        }
-        if let Err(err) = self.file.flush().await
-            && err.kind() != ErrorKind::WriteZero
-        {
-            return Err(DiagDeviceError::DeviceWriteFailed(err));
+            Transport::Dci { .. } => {
+                // The DCI transport programs masks via `diag_log_stream_config`
+                // rather than the Request/Response HDLC path; `write_request` is
+                // not used in normal DCI operation.
+                return Err(DiagDeviceError::DeviceWriteFailed(std::io::Error::other(
+                    "write_request is not supported on the DCI transport",
+                )));
+            }
         }
         Ok(())
     }
@@ -294,6 +385,10 @@ impl DiagDevice {
         for msg in self.read_response().await? {
             match msg {
                 Ok(Message::Log { .. }) => info!("skipping log response..."),
+                Ok(Message::Qsr4ExtMsgTerse { .. }) | Ok(Message::QshTracePayload { .. }) => {
+                    info!("skipping QSR4/trace response...")
+                }
+                Ok(Message::MultiRadio { .. }) => info!("skipping multi-radio response..."),
                 Ok(Message::Response {
                     payload, status, ..
                 }) => match payload {
@@ -325,6 +420,10 @@ impl DiagDevice {
         for msg in self.read_response().await? {
             match msg {
                 Ok(Message::Log { .. }) => info!("skipping log response..."),
+                Ok(Message::Qsr4ExtMsgTerse { .. }) | Ok(Message::QshTracePayload { .. }) => {
+                    info!("skipping QSR4/trace response...")
+                }
+                Ok(Message::MultiRadio { .. }) => info!("skipping multi-radio response..."),
                 Ok(Message::Response {
                     payload, status, ..
                 }) => {
@@ -345,6 +444,27 @@ impl DiagDevice {
     pub async fn config_logs(&mut self) -> DiagResult<()> {
         info!("retrieving diag logging capabilities...");
 
+        // The DCI transport programs the modem log mask via `diag_log_stream_config`
+        // (0x40) with u16 log codes — one command per code — rather than the QRTR
+        // 0x73 SetMask path. Set every raw-packet log code we care about (notably
+        // 0xB0C0 LTE RRC OTA) so the DCI data stream delivers it.
+        if let Transport::Dci { sock } = &mut self.transport {
+            let sock = sock.clone();
+            info!("DCI transport: programming log masks via diag_log_stream_config");
+            tokio::task::spawn_blocking(move || {
+                let mut sock = sock;
+                for code in LOG_CODES_FOR_RAW_PACKET_LOGGING.iter() {
+                    match sock.set_log_code(*code as u16) {
+                        Ok(()) => info!("DCI: set log code 0x{code:04x}"),
+                        Err(e) => warn!("DCI: failed to set 0x{code:04x}: {e}"),
+                    }
+                }
+            })
+            .await
+            .map_err(|e| DiagDeviceError::DeviceReadFailed(std::io::Error::other(e)))?;
+            return Ok(());
+        }
+
         // On the Orbic R500L5, first flip the modem's DCI auth flag over QRTR so
         // the DCI/data channel (and thus 0x10 log frames) can come up. This is a
         // no-op on other devices and when the QRTR transport is unavailable.
@@ -353,22 +473,70 @@ impl DiagDevice {
         // X55 / MHI diag drivers HDLC-encode responses by default; disable
         // that so the responses parse as classic 0x7e-framed messages.
         self.disable_hdlc().await?;
-        let log_mask_sizes = self.retrieve_id_ranges().await?;
+
+        // Prefer the real RetrieveIdRanges query (now routed over the bootstrap-
+        // ACKed CMD channel). If the modem does not report a mask-size table
+        // (SDX65 may reject or return short), fall back to scat's per-log-type
+        // `num_items` sizes so the SetMask bitsize matches the modem's actual
+        // log-code table instead of the hardcoded 0x800 that gets status=1.
+        let log_mask_sizes: [u32; 16] = match self.retrieve_id_ranges().await {
+            Ok(sizes) if sizes.iter().any(|&s| s > 0) => {
+                info!("MR6500: RetrieveIdRanges returned {:?}", sizes);
+                sizes
+            }
+            Ok(_) | Err(_) => {
+                // RetrieveIdRanges is unsupported on SDX65 (returns a 2-byte
+                // stub). Use the per-equipment `num_items` values from the
+                // modem's log_code_last_tbl (Orbic X55 RE confirmed equip 11
+                // LTE = 0x9FF/2559). These must match the modem table exactly:
+                // too large -> status=1 rejection.
+                let mut t = [0u32; 16];
+                for code in LOG_CODES_FOR_RAW_PACKET_LOGGING {
+                    let log_type = (code >> 12) as usize;
+                    if log_type < 16 && t[log_type] == 0 {
+                        t[log_type] = match log_type {
+                            1 => 0x83f,  // IP (DPL)
+                            4 => 0x918,  // WCDMA
+                            5 => 0x428,  // GSM
+                            7 => 0xb5e,  // UMTS
+                            11 => 0x826, // LTE — SDX65 log_code_last_tbl[11] == 2086 (NOT 0x9ff)
+                            _ => 0x9ff,
+                        };
+                    }
+                }
+                info!(
+                    "MR6500: RetrieveIdRanges unavailable — using log_code_last_tbl {:?}",
+                    t
+                );
+                t
+            }
+        };
 
         for (log_type, &log_mask_bitsize) in log_mask_sizes.iter().enumerate() {
             if log_mask_bitsize > 0 {
-                self.set_log_mask(log_type as u32, log_mask_bitsize).await?;
-                info!("enabled logging for log type {log_type}");
+                match self.set_log_mask(log_type as u32, log_mask_bitsize).await {
+                    Ok(()) => info!("enabled logging for log type {log_type}"),
+                    Err(e) => {
+                        info!("SetMask log type {log_type} rejected ({e}); continuing to next type")
+                    }
+                }
             }
         }
 
         Ok(())
     }
 
+    /// Borrow the QRTR command-channel socket if this device uses one (the Orbi
+    /// chardev-companion `qrtr` socket). Returns None when the device has no
+    /// QRTR path.
+    fn cmd_socket(&self) -> Option<&QrtrDiag> {
+        self.qrtr.as_ref()
+    }
+
     /// Read an EFS item from the modem over the QRTR diag command channel, or
     /// return None when no QRTR transport is available (other devices).
     pub async fn efs_read(&self, path: &str) -> DiagResult<Option<Vec<u8>>> {
-        let Some(qrtr) = &self.qrtr else {
+        let Some(qrtr) = self.cmd_socket() else {
             return Ok(None);
         };
         match qrtr.efs2_read_file(path) {
@@ -383,7 +551,7 @@ impl DiagDevice {
     /// Write an EFS item to the modem over the QRTR diag command channel.
     /// Returns true if the write was issued (QRTR transport present).
     pub async fn efs_write(&self, path: &str, value: &[u8]) -> DiagResult<bool> {
-        let Some(qrtr) = &self.qrtr else {
+        let Some(qrtr) = self.cmd_socket() else {
             return Ok(false);
         };
         match qrtr.efs2_write_file(path, value) {
@@ -398,10 +566,16 @@ impl DiagDevice {
         }
     }
 
+    /// Whether this device carries a QRTR diag path (the Orbic chardev-companion
+    /// socket).
+    fn has_qrtr(&self) -> bool {
+        self.cmd_socket().is_some()
+    }
+
     /// Flip the modem's DCI auth flag so the DCI/data channel can open. Reads
     /// the current value, writes "0" if non-zero, then re-reads to confirm.
     async fn enable_dci_over_qrtr(&mut self) -> DiagResult<()> {
-        if self.qrtr.is_none() {
+        if !self.has_qrtr() {
             return Ok(());
         }
         info!("probing modem DCI auth flag over QRTR...");

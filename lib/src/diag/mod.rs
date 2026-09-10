@@ -9,9 +9,26 @@ use thiserror::Error;
 
 pub mod diaglog;
 
+pub mod dci;
+
 pub mod qrtr;
 
 use diaglog::{LogBody, Timestamp};
+
+/// Byte length of the argument run in a QSR4 terse message, derived from the
+/// packed `num_size_args` byte (high nibble = bytes per arg, low = arg count).
+fn qsr4_arg_byte_len(num_size_args: u8) -> usize {
+    let arg_count = (num_size_args & 0x0f) as usize;
+    let arg_size = ((num_size_args >> 4) & 0x0f) as usize;
+    arg_count * arg_size
+}
+
+/// Byte length of the argument run in a Qsh trace payload. The `arg_count` byte
+/// carries `num_args + 0x13` in the reference implementation; decode it back.
+fn qsh_trace_arg_len(arg_count: u8) -> usize {
+    let num_args = arg_count.saturating_sub(0x13) as usize;
+    num_args * 4
+}
 
 pub const MESSAGE_TERMINATOR: u8 = 0x7e;
 pub const MESSAGE_ESCAPE_CHAR: u8 = 0x7d;
@@ -211,6 +228,59 @@ pub enum Message {
         body: LogBody,
     },
 
+    // DIAG_MULTI_RADIO_CMD_F (0x98): a multi-radio (dual-SIM) wrapper. An 8-byte
+    // header `[cmd][B][H][L]` (subscription id) precedes a NESTED diag packet;
+    // the nested body is itself a diag message (`0x10` log, `0x99` QSR4, etc.).
+    // See the reference `parse_diag_multisim` in qmdl-offline-parser.
+    //
+    // The inner message is decoded recursively in `from_raw` (deku cannot
+    // self-reference an enum variant), so this variant only carries the header
+    // fields plus the nested message result.
+    #[deku(id = "0x98")]
+    MultiRadio {
+        unk1: u8,
+        unk2: u16,
+        subscription_id: u32,
+        #[deku(skip)]
+        inner: Vec<u8>,
+        #[deku(skip)]
+        inner_message: Option<Box<Result<Message, DiagParsingError>>>,
+    },
+
+    // QSR4 (Qualcomm Smart Reporting 4) compressed printf-style messages. These
+    // carry a hash referencing an entry in a side-channel `.qdb` hash database;
+    // the arguments follow the 18-byte header as fixed-width little-endian words
+    // (width/count packed into `num_size_args`). See `crate::qsr4`.
+    #[deku(id = "0x99")]
+    Qsr4ExtMsgTerse {
+        ts_type: u8,
+        num_size_args: u8,
+        drop_count: u8,
+        timestamp: u64,
+        hash: u32,
+        unk: u16,
+        // remainder is the argument run; width/count derived from num_size_args
+        #[deku(count = "qsr4_arg_byte_len(*num_size_args)")]
+        args_data: Vec<u8>,
+    },
+
+    // Qsh trace payload (0x9d): similar terse trace message with a client id and
+    // hash into the `MtraceContent` section of the `.qdb`.
+    #[deku(id = "0x9d")]
+    QshTracePayload {
+        unk1: u8,
+        client_id: u8,
+        unk3: u8,
+        arg_count: u8,
+        unk5: u8,
+        unk6: u8,
+        unk7: u8,
+        unk_inc: u8,
+        hash: u32,
+        #[deku(count = "qsh_trace_arg_len(*arg_count)")]
+        args_data: Vec<u8>,
+    },
+
     // kinda unpleasant deku hackery here. deku expects an enum's variant to be
     // right before its data, but in this case, a status value comes between the
     // variants and the data. so we need to use deku's context (ctx) feature to
@@ -231,19 +301,87 @@ pub enum Message {
 impl Message {
     pub fn from_hdlc(data: &[u8]) -> Result<Message, DiagParsingError> {
         match hdlc_decapsulate(data, &CRC_CCITT) {
-            Ok(data) => match Message::from_bytes((&data, 0)) {
-                Ok(((leftover_bytes, _), res)) => {
-                    if !leftover_bytes.is_empty() {
-                        warn!(
-                            "warning: {} leftover bytes when parsing Message",
-                            leftover_bytes.len()
-                        );
-                    }
-                    Ok(res)
-                }
-                Err(e) => Err(DiagParsingError::MessageParsingError(e, data)),
-            },
+            Ok(data) => Self::from_raw(&data),
             Err(err) => Err(DiagParsingError::HdlcDecapsulationError(err, data.to_vec())),
+        }
+    }
+
+    /// Parse a diag `Message` directly from an unescaped payload, without HDLC
+    /// framing or CRC validation. Some transports (notably the SDX65 QRTR CMD
+    /// channel) deliver responses whose `0x7e`-framed interior is NOT
+    /// CRC-signed, so the strict `from_hdlc` path rejects them. This skips the
+    /// CRC check and hands the raw bytes to the Deku parser.
+    ///
+    /// The SDX65 diag-router prepends a response marker byte `0x13` (also seen
+    /// as a `01 <u16 len>` QRTR wrapper) ahead of the top-level command echo.
+    /// Strip a single leading `0x13` so the `Response` enum's `id_type = u8`
+    /// discriminator sees the real command opcode.
+    pub fn from_raw(data: &[u8]) -> Result<Message, DiagParsingError> {
+        let data = if data.first() == Some(&0x13) && data.len() > 1 && data[1] == 0x73 {
+            &data[1..]
+        } else {
+            data
+        };
+        match Message::from_bytes((data, 0)) {
+            Ok(((leftover_bytes, _), res)) => {
+                let mut msg = res;
+                // A `MultiRadio` (0x98) wrapper leaves its nested packet in
+                // `leftover_bytes` (the skip fields consume nothing). Decode it.
+                if let Message::MultiRadio {
+                    inner,
+                    inner_message,
+                    ..
+                } = &mut msg
+                {
+                    if !leftover_bytes.is_empty() && inner.is_empty() {
+                        *inner = leftover_bytes.to_vec();
+                        *inner_message = Some(Box::new(Self::from_raw(&leftover_bytes)));
+                    }
+                }
+                if !leftover_bytes.is_empty() && !matches!(msg, Message::MultiRadio { .. }) {
+                    warn!(
+                        "warning: {} leftover bytes when parsing Message",
+                        leftover_bytes.len()
+                    );
+                }
+                Ok(msg)
+            }
+            Err(e) => Err(DiagParsingError::MessageParsingError(e, data.to_vec())),
+        }
+    }
+
+    /// Recursively decode the nested packet of a `MultiRadio` (0x98) wrapper.
+    /// The inner bytes (after the 8-byte `[cmd][B][H][L]` header) are themselves
+    /// a diag message; `from_raw` re-enters the Deku parser on them. This mirrors
+    /// the reference `parse_diag_multisim` recursion.
+    pub fn unwrap_multi_radio(msg: Message) -> Message {
+        if let Message::MultiRadio {
+            unk1,
+            unk2,
+            subscription_id,
+            inner,
+            inner_message,
+        } = msg
+        {
+            if inner_message.is_none() && !inner.is_empty() {
+                let nested = Self::from_raw(&inner);
+                return Message::MultiRadio {
+                    unk1,
+                    unk2,
+                    subscription_id,
+                    inner,
+                    inner_message: Some(Box::new(nested)),
+                };
+            }
+            Message::MultiRadio {
+                unk1,
+                unk2,
+                subscription_id,
+                inner,
+                inner_message,
+            }
+        } else {
+            msg
         }
     }
 }

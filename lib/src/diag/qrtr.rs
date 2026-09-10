@@ -54,7 +54,7 @@ impl SockAddrQrtr {
 /// channel ("MODEM:CMD"). Discovered live via `qrtr-lookup`.
 pub const DIAG_SVC_ID: u32 = 0x1001;
 
-/// Modem node and the DIAG command-channel port it advertises.
+/// Modem node and the DIAG command-channel port it advertises (Orbic X55).
 pub const MODEM_NODE: u32 = 3;
 pub const MODEM_DIAG_CMD_PORT: u32 = 14;
 
@@ -81,6 +81,8 @@ impl DiagPktHeader {
 // diag command / subsystem identifiers (from the modem's diagchar.h).
 pub const DIAG_CMD_DIAG_SUBSYS: u8 = 0x4B;
 pub const DIAG_CMD_DIAG_SUBSYS_DELAY: u8 = 0x80; // DIAG_SUBSYS_CMD_VER_2 (delayed rsp)
+pub const DIAG_CMD_NV_READ: u8 = 0x26; // NV read (peek), top-level command
+pub const DIAG_CMD_NV_WRITE: u8 = 0x27; // NV write, top-level command
 pub const DIAG_SUBSYS_FS: u8 = 0x13; // DIAG_SUBSYS_FS = 19, EFS2 filesystem
 pub const DIAG_SS_DIAG: u8 = 0x12; // DIAG_SERV subsystem
 
@@ -111,6 +113,20 @@ pub const EFS_ITEM_FILE: i32 = 0o1000000; // open as an NV item file
 /// A connected QRTR datagram socket bound to the modem diag command service.
 pub struct QrtrDiag {
     fd: RawFd,
+}
+
+impl Clone for QrtrDiag {
+    /// Duplicate the socket fd so a cloned handle can be moved into a blocking
+    /// task without sharing the (not Send-bound) underlying fd state across
+    /// borrows. The clone owns its own fd and closes it on drop.
+    fn clone(&self) -> Self {
+        let fd = unsafe { libc::dup(self.fd) };
+        // dup(2) failing here means the fd table is exhausted; fall back to a
+        // sentinel that will surface as EBADF on the next I/O rather than panic.
+        Self {
+            fd: if fd >= 0 { fd } else { self.fd },
+        }
+    }
 }
 
 impl QrtrDiag {
@@ -272,6 +288,102 @@ impl QrtrDiag {
         );
         None
     }
+
+    /// Generalize one HDLC-encapsulated diag request -> matching synchronous
+    /// response. `match_prefix` identifies the synchronous echo of a top-level
+    /// command (e.g. `0x26 <id>`) so async log/msg frames are skipped. Returns
+    /// the raw response payload (starting at the command echo) or None.
+    fn diag_roundtrip(&self, req: &[u8], match_prefix: &[u8]) -> Option<Vec<u8>> {
+        let framed = hdlc_encapsulate(req, &CRC_CCITT);
+        self.send(&framed).ok()?;
+        let mut buf = vec![0u8; 16384];
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.duration_since(std::time::Instant::now());
+            let n = match self.recv(&mut buf, Some(remaining)) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let raw = &buf[..n];
+            // Prefer a CRC-signed interior frame: scan 7e..7e and de-escape.
+            if let (Some(s), Some(e)) = (
+                raw.iter().position(|&b| b == 0x7e),
+                raw.iter().rposition(|&b| b == 0x7e),
+            ) {
+                if e > s {
+                    if let Ok(p) = hdlc_decapsulate(&raw[s..=e], &CRC_CCITT) {
+                        if p.starts_with(match_prefix) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+            // Fall back to a raw window match (QRTR wrapper may not be signed).
+            if raw.windows(match_prefix.len()).any(|w| w == match_prefix) {
+                let idx = raw
+                    .windows(match_prefix.len())
+                    .position(|w| w == match_prefix)
+                    .unwrap();
+                return Some(raw[idx..].to_vec());
+            }
+        }
+        None
+    }
+
+    /// NV READ (opcode 0x26). Returns (item_id, 128-byte payload) or None.
+    /// Response layout per EfsTools NvReadCommandResponse: [0x26][id u16][128B].
+    pub fn nv_read(&self, item_id: u16) -> Option<(u16, [u8; 128])> {
+        let mut prefix = vec![DIAG_CMD_NV_READ];
+        prefix.extend_from_slice(&item_id.to_le_bytes());
+        let p = self.diag_roundtrip(&build_nv_read(item_id), &prefix)?;
+        // The response may have the HDLC-framed header trailing the echo; be
+        // tolerant of either a 3-byte or 7-byte leading header (some modems
+        // prepend a 4-byte `struct diag_pkt_header` echo).
+        let body = if p.len() >= 3 + 2 + 128 && p[0] == DIAG_CMD_NV_READ && p[1] == item_id as u8 {
+            &p[3..3 + 128]
+        } else if p.len() >= 7 + 128 && p[4] == DIAG_CMD_NV_READ {
+            &p[7..7 + 128]
+        } else {
+            eprintln!(
+                "nv_read id={item_id} unexpected resp len={} hex={}",
+                p.len(),
+                p.iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            return None;
+        };
+        let mut out = [0u8; 128];
+        out.copy_from_slice(body);
+        Some((item_id, out))
+    }
+
+    /// NV WRITE (opcode 0x27). Returns the echoed item id + status or None.
+    pub fn nv_write(&self, item_id: u16, payload: &[u8; 128]) -> Option<(u16, u8)> {
+        let mut prefix = vec![DIAG_CMD_NV_WRITE];
+        prefix.extend_from_slice(&item_id.to_le_bytes());
+        let p = self.diag_roundtrip(&build_nv_write(item_id, payload), &prefix)?;
+        eprintln!(
+            "nv_write id={item_id} resp len={} hex={}",
+            p.len(),
+            p.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        // status byte typically the last meaningful byte before framing.
+        let status = if let (Some(_s), Some(e)) = (
+            p.iter().position(|&b| b == 0x7e),
+            p.iter().rposition(|&b| b == 0x7e),
+        ) {
+            if e > 0 { p[e - 1] } else { 0 }
+        } else {
+            *p.last().unwrap_or(&0)
+        };
+        Some((item_id, status))
+    }
+
     pub fn efs2_hello(&self) -> Option<i32> {
         let (win, wbyte, ver) = (0x100000u32, 0x100000u32, 1i32);
         let mut body = Vec::new();
@@ -349,6 +461,78 @@ impl QrtrDiag {
     /// EFS2 CLOSE: no meaningful return.
     pub fn efs2_close(&self, fd: i32) {
         let _ = self.efs2_roundtrip(&build_efs_close(fd));
+    }
+
+    /// EFS2 OPENDIR: returns (dir_fd, err), or None on no response.
+    pub fn efs2_opendir(&self, path: &str) -> Option<(i32, i32)> {
+        let p = self.efs2_roundtrip(&build_efs_opendir(path))?;
+        eprintln!(
+            "efs2_opendir({path}) resp len={} hex={}",
+            p.len(),
+            p.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if p.len() < 12 {
+            return None;
+        }
+        let fd = i32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+        let err = i32::from_le_bytes([p[8], p[9], p[10], p[11]]);
+        Some((fd, err))
+    }
+
+    /// EFS2 READDIR: one entry. Returns (err, etype, size, name) or None.
+    pub fn efs2_readdir(&self, fd: i32, seq: i32) -> Option<(i32, i32, i32, String)> {
+        let p = self.efs2_roundtrip(&build_efs_readdir(fd, seq))?;
+        eprintln!(
+            "efs2_readdir(fd={fd} seq={seq}) resp len={} hex={}",
+            p.len(),
+            p.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if p.len() < 44 {
+            return None;
+        }
+        let err = i32::from_le_bytes([p[12], p[13], p[14], p[15]]);
+        let etype = i32::from_le_bytes([p[16], p[17], p[18], p[19]]);
+        let size = i32::from_le_bytes([p[24], p[25], p[26], p[27]]);
+        let name = p[40..]
+            .split(|&b| b == 0)
+            .next()
+            .map(|s| String::from_utf8_lossy(s).to_string())
+            .unwrap_or_default();
+        Some((err, etype, size, name))
+    }
+
+    /// List a directory: opendir -> readdir (seq 1..) -> closedir. Returns
+    /// (name, etype, size) entries (etype 1 = directory).
+    pub fn efs2_listdir(&self, path: &str) -> Result<Vec<(String, i32, i32)>, String> {
+        let (fd, err) = self.efs2_opendir(path).ok_or("opendir no response")?;
+        if err != 0 || fd < 0 {
+            return Err(format!("opendir err={err} fd={fd}"));
+        }
+        let mut out = Vec::new();
+        let mut seq = 1i32;
+        loop {
+            match self.efs2_readdir(fd, seq) {
+                Some((err, etype, size, name)) => {
+                    if err != 0 || name.is_empty() {
+                        break;
+                    }
+                    out.push((name, etype, size));
+                    seq += 1;
+                    if out.len() > 1000 {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        self.efs2_close(fd);
+        Ok(out)
     }
 
     /// Read a whole EFS2 file: stat -> open(RDONLY) -> read loop -> close.
@@ -498,6 +682,41 @@ pub fn build_efs_open(path: &str, flags: i32, perm: i32) -> Vec<u8> {
 /// EFS2 CLOSE (opcode 3): body = fd (i32 LE).
 pub fn build_efs_close(fd: i32) -> Vec<u8> {
     build_efs_subsys(EFS_CLOSE, &fd.to_le_bytes())
+}
+
+/// NV READ (top-level cmd 0x26): [0x26][item_id u16 LE] padded to 131 bytes,
+/// per JohnBel/EfsTools NvReadCommandRequest.GetData().
+pub fn build_nv_read(item_id: u16) -> Vec<u8> {
+    let mut data = vec![0u8; 131];
+    data[0] = DIAG_CMD_NV_READ;
+    data[1..3].copy_from_slice(&item_id.to_le_bytes());
+    data
+}
+
+/// NV WRITE (top-level cmd 0x27): [0x27][item_id u16 LE][128 bytes payload].
+pub fn build_nv_write(item_id: u16, payload: &[u8; 128]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(131);
+    data.push(DIAG_CMD_NV_WRITE);
+    data.extend_from_slice(&item_id.to_le_bytes());
+    data.extend_from_slice(payload);
+    data
+}
+
+/// EFS2 OPENDIR (opcode 11): body = name + NUL. Response: dir fd (i32).
+pub fn build_efs_opendir(path: &str) -> Vec<u8> {
+    let mut body = path.as_bytes().to_vec();
+    body.push(0);
+    build_efs_subsys(EFS_OPENDIR, &body)
+}
+
+/// EFS2 READDIR (opcode 12): body = fd (i32 LE) + seq (i32 LE). `seq` is the
+/// 1-based entry sequence number (starts at 1), per qcdm-efs2.
+/// Response layout: err@12, etype@16, size@24, name@40 (NUL-terminated).
+pub fn build_efs_readdir(fd: i32, seq: i32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&fd.to_le_bytes());
+    body.extend_from_slice(&seq.to_le_bytes());
+    build_efs_subsys(EFS_READDIR, &body)
 }
 
 /// EFS2 READ (opcode 4): body = fd(i32) size(i32) offset(i32).

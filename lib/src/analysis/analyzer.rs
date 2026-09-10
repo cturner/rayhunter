@@ -16,6 +16,7 @@ use super::{
     information_element::InformationElement, nas_null_cipher::NasNullCipherAnalyzer,
     no_nas_messages::NoNasMessagesAnalyzer, null_cipher::NullCipherAnalyzer,
     priority_2g_downgrade::LteSib6And7DowngradeAnalyzer, test_analyzer::TestAnalyzer,
+    timing_advance::TimingAdvanceAnalyzer,
 };
 
 /// A list of booleans which stores information about which analyzers are enabled
@@ -32,6 +33,7 @@ pub struct AnalyzerConfig {
     pub test_analyzer: bool,
     pub imsi_requested: bool,
     pub no_nas_messages: bool,
+    pub timing_advance: bool,
 }
 
 impl Default for AnalyzerConfig {
@@ -46,6 +48,7 @@ impl Default for AnalyzerConfig {
             incomplete_sib: true,
             test_analyzer: false,
             no_nas_messages: false,
+            timing_advance: true,
         }
     }
 }
@@ -389,6 +392,10 @@ impl Harness {
 
         if analyzer_config.diagnostic_analyzer {
             harness.add_analyzer(Box::new(DiagnosticAnalyzer {}));
+        }
+
+        if analyzer_config.timing_advance {
+            harness.add_analyzer(Box::new(TimingAdvanceAnalyzer::new()));
         }
 
         harness

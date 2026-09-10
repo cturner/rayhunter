@@ -256,6 +256,8 @@ async fn run_with_config(
             // R500L5 has a full touchscreen UI; until an orbic-style status
             // display is ported, run headless (web UI still works).
             Device::OrbicR500L5 => display::headless::update_ui,
+            // Netgear M6 Pro: no onboard display; headless web UI (like R500L5).
+            Device::Mr6500 => display::headless::update_ui,
         };
         update_ui(&task_tracker, &config, shutdown_token.clone(), ui_update_rx);
 

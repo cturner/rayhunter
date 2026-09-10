@@ -22,6 +22,8 @@ pub mod log_codes;
 pub mod pcap;
 pub mod plmn;
 pub mod qmdl;
+pub mod qmdl2;
+pub mod qsr4;
 #[cfg(test)]
 mod test_util;
 pub mod util;
@@ -49,6 +51,10 @@ pub enum Device {
     Moxee,
     /// Orbic Speed 5G (X55 platform). Config value: "orbicr500l5"
     OrbicR500L5,
+    /// Netgear Nighthawk M6 Pro MR6500 (SDX65 platform). Config value: "mr6500".
+    /// No /dev/diag chardev; diag I/O is carried over Qualcomm QRTR via
+    /// diag-router (CMD = node 3/port 17, DATA = node 2/port 16412).
+    Mr6500,
 }
 
 /// Facts about the device rayhunter is running on, gathered at runtime and

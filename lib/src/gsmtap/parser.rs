@@ -1,3 +1,4 @@
+use crate::diag::DiagParsingError;
 use crate::diag::Message;
 use crate::diag::diaglog::{LogBody, Nas4GMessageDirection, Timestamp};
 use crate::gsmtap::mac::mac_subpacket_to_gsmtap;
@@ -14,9 +15,22 @@ pub enum GsmtapParserError {
     InvalidLteRrcOtaHeaderPduNum(u8, u8),
     #[error("Invalid LteMacRachResponse packet: {0}")]
     InvalidLteMacRachResponse(String),
+    #[error("MultiRadio (0x98) inner parse error: {0}")]
+    MultiRadioParseError(Box<DiagParsingError>),
 }
 
 pub fn parse(msg: Message) -> Result<Option<(Timestamp, GsmtapMessage)>, GsmtapParserError> {
+    // A `MultiRadio` (0x98) wrapper carries its real payload as a nested diag
+    // message. Recurse so the analyzer sees the inner `Log` (e.g. 0xB0C0 LTE RRC
+    // OTA) instead of silently dropping the frame.
+    if let Message::MultiRadio { inner_message, .. } = msg {
+        return match inner_message.map(|b| *b) {
+            Some(Ok(inner)) => parse(inner),
+            Some(Err(e)) => Err(GsmtapParserError::MultiRadioParseError(Box::new(e))),
+            None => Ok(None),
+        };
+    }
+
     if let Message::Log {
         timestamp, body, ..
     } = msg
