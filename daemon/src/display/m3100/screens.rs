@@ -4,12 +4,13 @@
 //! reproduces the stock menu tree 1:1 while adding live rayhunter status.
 //!
 //! Screens:
-//!   - Home (status: recording/warning, signal, battery, connected devices)
+//!   - Home (recording/warning status + battery/signal/devices summary)
 //!   - Menu (the config.xml menu tree)
 //!   - Info panels (swipeable network/messages/charging/battery/usage/notif)
-//!   - Individual app screens (Wi-Fi, Settings, About, Help, ...)
+//!   - Individual app screens (Wi-Fi, About, Settings, Help, Messages, ...)
 
 use super::canvas::{Canvas, Color};
+use super::data::LiveData;
 use super::input::{InputDecoder, InputEvent};
 use super::menus::{enabled_menu, MenuApp};
 use super::theme;
@@ -28,30 +29,26 @@ enum Screen {
 /// The UI renderer + state machine.
 pub struct Ui {
     screen: Screen,
-    menu_index: usize,
     info_panel_index: usize,
     decoder: InputDecoder,
     state: DisplayState,
-    /// live battery percent (0..=100), None if unreadable
-    battery_pct: Option<u8>,
-    /// signal/technology string (best-effort)
-    tech: String,
-    /// # of connected WiFi devices (best-effort)
-    device_count: Option<u32>,
+    data: LiveData,
 }
 
 impl Ui {
     pub fn new() -> Self {
         Ui {
             screen: Screen::Home,
-            menu_index: 0,
             info_panel_index: 0,
             decoder: InputDecoder::new(),
             state: DisplayState::Recording,
-            battery_pct: None,
-            tech: String::new(),
-            device_count: None,
+            data: LiveData::default(),
         }
+    }
+
+    /// Mutable access to live device data (refresh happens in the UI loop).
+    pub fn data_mut(&mut self) -> &mut LiveData {
+        &mut self.data
     }
 
     /// Update rayhunter display state (recording/paused/warning).
@@ -59,15 +56,7 @@ impl Ui {
         self.state = s;
     }
 
-    /// Refresh live data providers (battery/tech/devices) reading sysfs.
-    pub fn refresh_live(&mut self) {
-        self.battery_pct = read_battery();
-        self.tech = read_technology();
-        self.device_count = count_devices();
-    }
-
-    /// Feed one raw input event; returns whether the UI changed (to trigger a
-    /// repaint).
+    /// Feed one raw input event; returns whether the UI changed.
     pub fn feed_raw(&mut self, ev: (u16, u16, i32)) -> bool {
         self.decoder.feed(ev);
         self.drain_events()
@@ -91,8 +80,8 @@ impl Ui {
             InputEvent::Swipe { dx } => self.on_swipe(dx),
             InputEvent::ButtonPress => self.on_button(),
             InputEvent::PowerDoublePress => {
-                // Power double-press is handled by key_input.rs (recording
-                // toggle). Here it can also mean "back to home".
+                // Power double-press already toggles recording elsewhere
+                // (key_input). Here: return to Home.
                 self.screen = Screen::Home;
                 true
             }
@@ -101,46 +90,33 @@ impl Ui {
 
     fn on_button(&mut self) -> bool {
         // The single GPIO button toggles between Home and Menu.
-        match self.screen {
-            Screen::Home => {
-                self.screen = Screen::Menu { selected: 0 };
-            }
-            Screen::Menu { .. } => {
-                self.screen = Screen::Home;
-            }
-            _ => {
-                self.screen = Screen::Home;
-            }
-        }
+        self.screen = match self.screen {
+            Screen::Home => Screen::Menu { selected: 0 },
+            _ => Screen::Home,
+        };
         true
     }
 
     fn on_swipe(&mut self, dx: i32) -> bool {
-        match self.screen {
-            Screen::Home | Screen::InfoPanel(_) => {
-                let n = super::menus::INFO_PANELS
-                    .iter()
-                    .filter(|(_, en)| *en)
-                    .count();
-                if n == 0 {
-                    return false;
-                }
-                let delta = if dx < 0 { 1i32 } else { -1i32 };
-                let cur = self.screen_index();
-                let next = (cur + delta).rem_euclid(n as i32) as usize;
-                self.info_panel_index = next;
-                self.screen = Screen::InfoPanel(next);
-                true
-            }
-            _ => false,
+        let panels: Vec<(&str, bool)> = super::menus::INFO_PANELS
+            .iter()
+            .filter(|(_, en)| *en)
+            .copied()
+            .collect();
+        if panels.is_empty() {
+            return false;
         }
-    }
-
-    fn screen_index(&self) -> i32 {
-        match self.screen {
+        let n = panels.len() as i32;
+        // Enter/advance info panel from Home too.
+        let cur: i32 = match self.screen {
             Screen::InfoPanel(i) => i as i32,
             _ => self.info_panel_index as i32,
-        }
+        };
+        let delta = if dx < 0 { 1 } else { -1 };
+        let next = (cur + delta).rem_euclid(n) as usize;
+        self.info_panel_index = next;
+        self.screen = Screen::InfoPanel(next);
+        true
     }
 
     fn on_tap(&mut self, _x: u16, _y: u16) -> bool {
@@ -153,11 +129,7 @@ impl Ui {
                 self.open_menu_item(selected);
                 true
             }
-            Screen::App(_) => {
-                self.screen = Screen::Home;
-                true
-            }
-            Screen::InfoPanel(_) => {
+            Screen::App(_) | Screen::InfoPanel(_) => {
                 self.screen = Screen::Home;
                 true
             }
@@ -167,11 +139,11 @@ impl Ui {
     fn open_menu_item(&mut self, selected: usize) {
         let apps: Vec<&MenuApp> = enabled_menu().collect();
         if let Some(app) = apps.get(selected) {
-            if app.id == "home" {
-                self.screen = Screen::Home;
+            self.screen = if app.id == "home" {
+                Screen::Home
             } else {
-                self.screen = Screen::App(app.id);
-            }
+                Screen::App(app.id)
+            };
         }
     }
 
@@ -186,75 +158,93 @@ impl Ui {
         }
     }
 
-    // ---- screen renderers ----
+    // ---- shared render helpers ----
 
     fn render_header(&self, canvas: &mut Canvas, title: &str) {
         canvas.fill_rect(0, 0, Canvas::WIDTH, 24, theme::RAYHUNTER_BLUE);
         canvas.text(4, 4, title, Color::WHITE);
     }
 
-    fn render_home(&self, canvas: &mut Canvas) {
-        self.render_header(canvas, "rayhunter");
+    /// A key/value row: label left, value right (value color optional).
+    fn row(
+        &self,
+        canvas: &mut Canvas,
+        y: i32,
+        label: &str,
+        value: &str,
+        value_color: Color,
+    ) {
+        canvas.text(16, y, label, theme::TEXT_COLOR);
+        canvas.text_right((Canvas::WIDTH as i32) - 16, y, value, value_color);
+    }
 
-        // Status banner.
-        let (status, color) = match self.state {
+    fn status_banner(&self) -> (&'static str, Color) {
+        match self.state {
             DisplayState::Paused => ("PAUSED", theme::STOCK_GRAY),
             DisplayState::Recording => ("RECORDING", theme::RAYHUNTER_GREEN),
             DisplayState::WarningDetected { event_type } => match event_type {
                 EventType::Low => ("WARNING: LOW", theme::STOCK_GREEN),
-                EventType::Medium => ("WARNING: MED", Color(0xff, 0xa5, 0x00)),
+                EventType::Medium => ("WARNING: MEDIUM", Color(0xff, 0xa5, 0x00)),
                 EventType::High => ("WARNING: HIGH", theme::STOCK_RED),
                 EventType::Informational => ("RECORDING", theme::RAYHUNTER_GREEN),
             },
-        };
-        let y = 32;
-        canvas.text_center((Canvas::WIDTH / 2) as i32, y, status, color);
+        }
+    }
 
-        let mut row = 72u32;
-        // Battery
-        match self.battery_pct {
+    // ---- screens ----
+
+    fn render_home(&self, canvas: &mut Canvas) {
+        self.render_header(canvas, "rayhunter");
+
+        let (status, color) = self.status_banner();
+        canvas.text_center((Canvas::WIDTH / 2) as i32, 34, status, color);
+
+        let mut y = 68i32;
+        // battery + charge state
+        match self.data.battery_pct {
             Some(p) => {
-                canvas.text(16, row as i32, "Battery", theme::TEXT_COLOR);
-                canvas.text_right(
-                    (Canvas::WIDTH - 16) as i32,
-                    row as i32,
-                    &format!("{}%", p),
-                    theme::BATTERY_GREEN,
-                );
-                row += 24;
+                let mut v = format!("{p}%");
+                if self.data.plugged_in {
+                    v.push_str(" (plugged)");
+                }
+                self.row(canvas, y, "Battery", &v, theme::BATTERY_GREEN);
+                y += 22;
             }
             None => {}
         }
-
-        // Network technology
-        if !self.tech.is_empty() {
-            canvas.text(16, row as i32, "Network", theme::TEXT_COLOR);
-            canvas.text_right(
-                (Canvas::WIDTH - 16) as i32,
-                row as i32,
-                &self.tech,
-                theme::TEXT_COLOR,
-            );
-            row += 24;
+        // signal (RSSI) + active band
+        let mut sig = String::new();
+        if !self.data.rssi.is_empty() {
+            sig.push_str(&format!("{} dBm", self.data.rssi));
+        }
+        if !self.data.active_band.is_empty() {
+            if !sig.is_empty() {
+                sig.push_str("  ");
+            }
+            sig.push_str(&format!("B{}", self.data.active_band));
+        }
+        if !sig.is_empty() {
+            self.row(canvas, y, "Signal", &sig, theme::TEXT_COLOR);
+            y += 22;
+        }
+        // operator (MCC/MNC)
+        if !self.data.mcc_mnc.is_empty() {
+            self.row(canvas, y, "Carrier", &self.data.mcc_mnc, theme::TEXT_COLOR);
+            y += 22;
+        }
+        // connected devices count
+        let n = self.data.clients.len();
+        self.row(canvas, y, "Devices", &n.to_string(), theme::TEXT_COLOR);
+        y += 22;
+        // SSID
+        if !self.data.ssid.is_empty() {
+            self.row(canvas, y, "Wi-Fi", &self.data.ssid, theme::TEXT_COLOR);
         }
 
-        // Connected devices
-        if let Some(n) = self.device_count {
-            canvas.text(16, row as i32, "Devices", theme::TEXT_COLOR);
-            canvas.text_right(
-                (Canvas::WIDTH - 16) as i32,
-                row as i32,
-                &n.to_string(),
-                theme::TEXT_COLOR,
-            );
-            row += 24;
-        }
-
-        // Hint
         canvas.text_center(
             (Canvas::WIDTH / 2) as i32,
             (Canvas::HEIGHT - 24) as i32,
-            "Tap for menu",
+            "Tap for menu  |  swipe for info",
             theme::STOCK_DARK_GRAY,
         );
     }
@@ -282,14 +272,18 @@ impl Ui {
         }
     }
 
-    fn render_info_panel(&self, canvas: &mut Canvas, i: usize) {
-        let panels: Vec<(&str, bool)> = super::menus::INFO_PANELS
+    fn enabled_panels() -> Vec<(&'static str, bool)> {
+        super::menus::INFO_PANELS
             .iter()
             .filter(|(_, en)| *en)
             .copied()
-            .collect();
+            .collect()
+    }
+
+    fn render_info_panel(&self, canvas: &mut Canvas, i: usize) {
+        let panels = Self::enabled_panels();
         let (name, _) = panels.get(i).copied().unwrap_or(("network", true));
-        self.render_header(canvas, match name {
+        let title = match name {
             "network" => "Network",
             "messages" => "Messages",
             "universal_charging" => "Charging",
@@ -297,19 +291,65 @@ impl Ui {
             "data_usage" => "Data Usage",
             "notifications" => "Notifications",
             _ => name,
-        });
-        let body = match name {
-            "network" => format!("Technology: {}", if self.tech.is_empty() { "—" } else { &self.tech }),
-            "messages" => "No new messages".to_string(),
-            "universal_charging" => "USB charging available".to_string(),
-            "battery_preservation" => {
-                format!("Battery: {}", self.battery_pct.map(|p| format!("{}%", p)).unwrap_or_else(|| "?".into()))
-            }
-            "data_usage" => "Data usage unavailable".to_string(),
-            "notifications" => "No notifications".to_string(),
-            _ => String::new(),
         };
-        canvas.text(16, 40, &body, theme::TEXT_COLOR);
+        self.render_header(canvas, title);
+
+        let mut y = 40i32;
+        match name {
+            "network" => {
+                if !self.data.mcc_mnc.is_empty() {
+                    self.row(canvas, y, "Operator", &self.data.mcc_mnc, theme::TEXT_COLOR);
+                    y += 22;
+                }
+                if !self.data.rssi.is_empty() {
+                    self.row(canvas, y, "RSSI", &self.data.rssi, theme::TEXT_COLOR);
+                    y += 22;
+                }
+                if !self.data.active_band.is_empty() {
+                    self.row(canvas, y, "Band", &self.data.active_band, theme::TEXT_COLOR);
+                    y += 22;
+                }
+                if !self.data.wan_ip.is_empty() {
+                    self.row(canvas, y, "WAN IP", &self.data.wan_ip, theme::TEXT_COLOR);
+                }
+            }
+            "messages" => {
+                canvas.text(16, y, "No new messages", theme::STOCK_DARK_GRAY);
+            }
+            "universal_charging" => {
+                let txt = if self.data.plugged_in {
+                    "Charging via USB-C"
+                } else {
+                    "Not charging"
+                };
+                canvas.text(16, y, txt, theme::TEXT_COLOR);
+            }
+            "battery_preservation" => {
+                let pct = self
+                    .data
+                    .battery_pct
+                    .map(|p| format!("{p}%"))
+                    .unwrap_or_else(|| "?".into());
+                self.row(canvas, y, "Battery", &pct, theme::BATTERY_GREEN);
+            }
+            "data_usage" => {
+                canvas.text(16, y, "Metered usage", theme::TEXT_COLOR);
+                y += 22;
+                canvas.text(16, y, "Refer to web UI", theme::STOCK_DARK_GRAY);
+            }
+            "notifications" => {
+                canvas.text(16, y, "No notifications", theme::STOCK_DARK_GRAY);
+            }
+            _ => {}
+        }
+
+        // swipe hint
+        canvas.text_center(
+            (Canvas::WIDTH / 2) as i32,
+            (Canvas::HEIGHT - 16) as i32,
+            &format!("swipe  ({}/{})", i + 1, panels.len()),
+            theme::STOCK_DARK_GRAY,
+        );
     }
 
     fn render_app(&self, canvas: &mut Canvas, id: &str) {
@@ -318,66 +358,108 @@ impl Ui {
             .map(|a| a.title)
             .unwrap_or(id);
         self.render_header(canvas, title);
-        // Placeholder body for each app (will be fleshed out with live data).
-        let body = match id {
-            "wifi" => "Wi-Fi settings",
-            "connected_devices" => "Connected devices",
-            "data_usage" => "Data usage",
-            "settings" => "Settings",
-            "universal_charging" => "Universal charging",
-            "software_update" => "Software update",
-            "sms" => "Messages",
-            "mifi_info" => "About this device",
-            "help" => "Help",
-            "sim_unlock" => "SIM status",
-            _ => "—",
-        };
-        canvas.text_center((Canvas::WIDTH / 2) as i32, 96, body, theme::TEXT_COLOR);
+
+        let mut y = 36i32;
+        match id {
+            "wifi" => {
+                if !self.data.ssid.is_empty() {
+                    self.row(canvas, y, "SSID", &self.data.ssid, theme::TEXT_COLOR);
+                    y += 22;
+                }
+                if !self.data.channel.is_empty() {
+                    self.row(canvas, y, "Channel", &self.data.channel, theme::TEXT_COLOR);
+                    y += 22;
+                }
+                if !self.data.wifi_state.is_empty() {
+                    self.row(canvas, y, "Status", &self.data.wifi_state, theme::TEXT_COLOR);
+                }
+            }
+            "connected_devices" => {
+                if self.data.clients.is_empty() {
+                    canvas.text(16, y, "No devices connected", theme::STOCK_DARK_GRAY);
+                } else {
+                    for (ip, name) in self.data.clients.iter().take((Canvas::HEIGHT as usize - 60) / 22) {
+                        let label = format!("{name}  {ip}");
+                        canvas.text(16, y, &label, theme::TEXT_COLOR);
+                        y += 22;
+                    }
+                    let total = self.data.clients.len();
+                    canvas.text_center(
+                        (Canvas::WIDTH / 2) as i32,
+                        (Canvas::HEIGHT - 16) as i32,
+                        &format!("{total} device(s)"),
+                        theme::STOCK_DARK_GRAY,
+                    );
+                }
+            }
+            "data_usage" => {
+                canvas.text(16, y, "Metered usage", theme::TEXT_COLOR);
+                y += 22;
+                canvas.text(16, y, "Refer to web UI", theme::STOCK_DARK_GRAY);
+            }
+            "settings" => {
+                self.row(canvas, y, "Firmware", &self.data.fw_version, theme::TEXT_COLOR);
+                y += 22;
+                if !self.data.model.is_empty() {
+                    self.row(canvas, y, "Model", &self.data.model, theme::TEXT_COLOR);
+                }
+            }
+            "universal_charging" => {
+                let txt = if self.data.plugged_in {
+                    "Charging via USB-C"
+                } else {
+                    "Not charging"
+                };
+                canvas.text(16, y, txt, theme::TEXT_COLOR);
+            }
+            "sim_unlock" => {
+                if !self.data.mcc_mnc.is_empty() {
+                    self.row(canvas, y, "Operator", &self.data.mcc_mnc, theme::TEXT_COLOR);
+                    y += 22;
+                }
+                if !self.data.imsi.is_empty() {
+                    self.row(canvas, y, "IMSI", &self.data.imsi, theme::TEXT_COLOR);
+                }
+            }
+            "mifi_info" => {
+                if !self.data.model.is_empty() {
+                    self.row(canvas, y, "Model", &self.data.model, theme::TEXT_COLOR);
+                    y += 22;
+                }
+                if !self.data.fw_version.is_empty() {
+                    self.row(canvas, y, "Firmware", &self.data.fw_version, theme::TEXT_COLOR);
+                    y += 22;
+                }
+                if !self.data.lan_ip.is_empty() {
+                    self.row(canvas, y, "LAN IP", &self.data.lan_ip, theme::TEXT_COLOR);
+                    y += 22;
+                }
+                if !self.data.wan_ip.is_empty() {
+                    self.row(canvas, y, "WAN IP", &self.data.wan_ip, theme::TEXT_COLOR);
+                }
+            }
+            "help" => {
+                canvas.text(16, y, "rayhunter on M3100", theme::TEXT_COLOR);
+                y += 22;
+                canvas.text(16, y, "Tap button for menu", theme::STOCK_DARK_GRAY);
+            }
+            _ => {
+                canvas.text_center(
+                    (Canvas::WIDTH / 2) as i32,
+                    96,
+                    "Not yet implemented",
+                    theme::STOCK_DARK_GRAY,
+                );
+            }
+        }
+
         canvas.text_center(
             (Canvas::WIDTH / 2) as i32,
-            (Canvas::HEIGHT - 24) as i32,
+            (Canvas::HEIGHT - 16) as i32,
             "Tap to return",
             theme::STOCK_DARK_GRAY,
         );
     }
-}
-
-// ---- live data providers (sysfs) ----
-
-fn read_file(path: &str) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-}
-
-fn read_battery() -> Option<u8> {
-    read_file("/sys/class/power_supply/battery/capacity")
-        .and_then(|s| s.parse::<u8>().ok())
-}
-
-fn read_technology() -> String {
-    // Best-effort: read the modem tech from a few candidate sysfs paths.
-    for path in [
-        "/sys/class/net/wwan0/device/technology",
-        "/sys/class/net/rmnet0/device/technology",
-    ] {
-        if let Some(v) = read_file(path) {
-            if !v.is_empty() {
-                return v;
-            }
-        }
-    }
-    // Fallback: check for an LTE attach hint.
-    String::new()
-}
-
-fn count_devices() -> Option<u32> {
-    // Count associated stations via dhcp leases.
-    let leases = read_file("/tmp/dnsmasq.leases")
-        .or_else(|| read_file("/var/lib/dnsmasq/dnsmasq.leases"));
-    if let Some(content) = leases {
-        let n = content.lines().filter(|l| !l.trim().is_empty()).count() as u32;
-        return Some(n);
-    }
-    None
 }
 
 #[cfg(test)]
@@ -397,5 +479,12 @@ mod tests {
         assert!(matches!(ui.screen, Screen::Menu { .. }));
         assert!(ui.on_button());
         assert_eq!(ui.screen, Screen::Home);
+    }
+
+    #[test]
+    fn swipe_advances_info_panel() {
+        let mut ui = Ui::new();
+        assert!(ui.on_swipe(1));
+        assert!(matches!(ui.screen, Screen::InfoPanel(_)));
     }
 }

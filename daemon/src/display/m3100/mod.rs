@@ -7,6 +7,7 @@
 //! rayhunter recording/warning status.
 
 mod canvas;
+mod data;
 mod font;
 mod input;
 mod menus;
@@ -25,7 +26,6 @@ use crate::config;
 use crate::display::DisplayState;
 
 use canvas::Canvas;
-use input::InputDecoder;
 use screens::Ui;
 
 const FB_PATH: &str = "/dev/fb0";
@@ -97,7 +97,7 @@ pub fn update_ui(
 
     task_tracker.spawn(async move {
         let mut ui = Ui::new();
-        ui.refresh_live();
+        let mut gate = data::RefreshGate::new();
 
         let mut frame = Canvas::new();
         ui.render(&mut frame);
@@ -126,8 +126,13 @@ pub fn update_ui(
                     }
                 }
                 _ = ticker.tick() => {
-                    // periodic live-data refresh (battery/tech/devices)
-                    ui.refresh_live();
+                    // cheap fields every tick
+                    ui.data_mut().refresh_fast().await;
+                    // expensive modem fields ~5s
+                    if gate.modem_due() {
+                        ui.data_mut().refresh_modem();
+                        gate.mark_modem();
+                    }
                     repaint = true;
                 }
             }
