@@ -9,6 +9,7 @@
 mod canvas;
 mod data;
 mod font;
+mod icons;
 mod input;
 mod menus;
 mod screens;

@@ -11,6 +11,7 @@
 
 use super::canvas::{Canvas, Color};
 use super::data::LiveData;
+use super::icons;
 use super::input::{InputDecoder, InputEvent};
 use super::menus::{enabled_menu, MenuApp};
 use super::theme;
@@ -21,9 +22,32 @@ use rayhunter::analysis::analyzer::EventType;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Home,
-    Menu { selected: usize },
+    Menu { selected: usize, scroll: usize },
     App(&'static str),
     InfoPanel(usize),
+}
+
+/// Menu tile grid geometry.
+const MENU_COLS: usize = 2;
+const MENU_ROW_H: i32 = 62;
+const MENU_TOP: i32 = 28; // below the 24px header + a little gap
+const MENU_TILE_H: i32 = 56;
+const MENU_TILE_GAP: i32 = 6;
+
+/// Tile width for the 2-column grid (accounts for side margins + gap).
+fn tile_width() -> i32 {
+    ((Canvas::WIDTH as i32) - 6 - 6 - (MENU_TILE_GAP * (MENU_COLS as i32 - 1)))
+        / MENU_COLS as i32
+}
+
+/// Number of tile rows that fit vertically below the header.
+fn rows_visible() -> i32 {
+    ((Canvas::HEIGHT as i32) - MENU_TOP - 18) / MENU_ROW_H
+}
+
+/// Width of a text string using the canvas 8px font advance.
+fn canvas_text_width(s: &str) -> i32 {
+    s.chars().count() as i32 * 8
 }
 
 /// The UI renderer + state machine.
@@ -91,13 +115,30 @@ impl Ui {
     fn on_button(&mut self) -> bool {
         // The single GPIO button toggles between Home and Menu.
         self.screen = match self.screen {
-            Screen::Home => Screen::Menu { selected: 0 },
+            Screen::Home => Screen::Menu { selected: 0, scroll: 0 },
             _ => Screen::Home,
         };
         true
     }
 
     fn on_swipe(&mut self, dx: i32) -> bool {
+        // Inside the Menu, vertical sweep scrolls the tile grid. Horizontal
+        // swipes (and swipes on other screens) cycle the info panels.
+        if let Screen::Menu { ref mut scroll, .. } = self.screen {
+            let apps = enabled_menu().count();
+            let rows = apps.div_ceil(MENU_COLS);
+            let max_scroll = rows.saturating_sub(rows_visible() as usize);
+            if dx != 0 {
+                // Treat any swipe in the menu as a scroll step.
+                if dx > 0 {
+                    *scroll = (*scroll).saturating_sub(1);
+                } else {
+                    *scroll = (*scroll + 1).min(max_scroll);
+                }
+                return true;
+            }
+        }
+
         let panels: Vec<(&str, bool)> = super::menus::INFO_PANELS
             .iter()
             .filter(|(_, en)| *en)
@@ -107,7 +148,6 @@ impl Ui {
             return false;
         }
         let n = panels.len() as i32;
-        // Enter/advance info panel from Home too.
         let cur: i32 = match self.screen {
             Screen::InfoPanel(i) => i as i32,
             _ => self.info_panel_index as i32,
@@ -119,20 +159,44 @@ impl Ui {
         true
     }
 
-    fn on_tap(&mut self, _x: u16, _y: u16) -> bool {
+    fn on_tap(&mut self, x: u16, y: u16) -> bool {
         match self.screen {
             Screen::Home => {
-                self.screen = Screen::Menu { selected: 0 };
+                self.screen = Screen::Menu { selected: 0, scroll: 0 };
                 true
             }
-            Screen::Menu { selected } => {
-                self.open_menu_item(selected);
+            Screen::Menu { scroll, .. } => {
+                // Map tap coordinates to a menu tile, then open it.
+                if let Some(idx) = self.menu_tile_at(x as i32, y as i32, scroll) {
+                    self.open_menu_item(idx);
+                }
                 true
             }
             Screen::App(_) | Screen::InfoPanel(_) => {
                 self.screen = Screen::Home;
                 true
             }
+        }
+    }
+
+    /// Which menu tile (absolute index into `enabled_menu`) contains (x, y),
+    /// given the current scroll row offset.
+    fn menu_tile_at(&self, x: i32, y: i32, scroll: usize) -> Option<usize> {
+        if y < MENU_TOP || y > MENU_TOP + rows_visible() * MENU_ROW_H {
+            return None;
+        }
+        let col = x / (tile_width());
+        if col as usize >= MENU_COLS {
+            return None;
+        }
+        let row = (y - MENU_TOP) / MENU_ROW_H;
+        let row = row as usize + scroll;
+        let idx = row * MENU_COLS + col as usize;
+        let apps = enabled_menu().count();
+        if idx < apps {
+            Some(idx)
+        } else {
+            None
         }
     }
 
@@ -152,7 +216,7 @@ impl Ui {
         canvas.clear(theme::BG_COLOR);
         match self.screen {
             Screen::Home => self.render_home(canvas),
-            Screen::Menu { selected } => self.render_menu(canvas, selected),
+            Screen::Menu { selected, scroll } => self.render_menu(canvas, selected, scroll),
             Screen::InfoPanel(i) => self.render_info_panel(canvas, i),
             Screen::App(id) => self.render_app(canvas, id),
         }
@@ -249,26 +313,53 @@ impl Ui {
         );
     }
 
-    fn render_menu(&self, canvas: &mut Canvas, selected: usize) {
+    fn render_menu(&self, canvas: &mut Canvas, selected: usize, scroll: usize) {
         self.render_header(canvas, "Menu");
         let apps: Vec<&MenuApp> = enabled_menu().collect();
-        let h = theme::MENU_ITEM_HEIGHT;
-        let start_y = 24u32;
-        for (i, app) in apps.iter().enumerate() {
-            let y = start_y + i as u32 * h;
-            if y >= Canvas::HEIGHT {
-                break;
+        let tw = tile_width();
+        let rows = rows_visible();
+
+        // Draw the tiles that fit on screen, offset by `scroll` rows.
+        'outer: for r in 0..rows {
+            let abs_row = r as usize + scroll;
+            for c in 0..MENU_COLS {
+                let idx = abs_row * MENU_COLS + c;
+                if idx >= apps.len() {
+                    break 'outer;
+                }
+                let app = apps[idx];
+                let x = 6 + c as i32 * (tw + 6);
+                let y = MENU_TOP + r * MENU_ROW_H;
+                let sel = idx == selected;
+
+                // Tile body.
+                let fill = if sel {
+                    theme::RAYHUNTER_DARK_BLUE
+                } else {
+                    Color(0x18, 0x18, 0x18)
+                };
+                canvas.fill_rect(x, y, tw as u32, MENU_TILE_H as u32, fill);
+                let border = if sel { theme::RAYHUNTER_GREEN } else { theme::STOCK_GRIDLINE };
+                canvas.rect(x, y, tw as u32, MENU_TILE_H as u32, border);
+
+                // Icon centered-left, label below/right.
+                let ic = icons::for_app(app.id);
+                icons::draw(canvas, x + 8, y + 8, ic, theme::TEXT_COLOR);
+                // Label under icon, centered in tile.
+                let label_x = x + (tw / 2) as i32 - (canvas_text_width(app.title) as i32 / 2);
+                canvas.text(label_x, y + MENU_TILE_H - 20, app.title, theme::TEXT_COLOR);
             }
-            let sel = i == selected;
-            let fill = if sel {
-                theme::RAYHUNTER_BLUE
-            } else {
-                theme::BG_COLOR
-            };
-            let fg = if sel { Color::WHITE } else { theme::TEXT_COLOR };
-            canvas.fill_rect(0, y as i32, Canvas::WIDTH, h, fill);
-            canvas.text(16, (y + (h - 16) / 2) as i32, app.title, fg);
-            canvas.hline(0, (y + h - 1) as i32, Canvas::WIDTH, theme::STOCK_GRIDLINE);
+        }
+
+        // Scroll indicator (if more rows than visible).
+        let total_rows = apps.len().div_ceil(MENU_COLS);
+        if total_rows > rows as usize {
+            canvas.text_center(
+                (Canvas::WIDTH / 2) as i32,
+                (Canvas::HEIGHT - 14) as i32,
+                &format!("swipe  ({}/{})", scroll + 1, total_rows),
+                theme::STOCK_DARK_GRAY,
+            );
         }
     }
 
