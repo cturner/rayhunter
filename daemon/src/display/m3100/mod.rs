@@ -16,8 +16,6 @@ mod theme;
 
 use std::time::Duration;
 
-use tokio::fs::OpenOptions;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -29,21 +27,71 @@ use canvas::Canvas;
 use screens::Ui;
 
 const FB_PATH: &str = "/dev/fb0";
+const FB_W: u32 = 320;
+const FB_H: u32 = 240;
 const REFRESH_MS: u64 = 100;
 
-/// The input devices we read. Order matters (touch last so its higher-rate
-/// stream doesn't starve button reads is not required here; we read all).
+/// The input devices we read (power/gpio/touch).
 const INPUT_DEVICES: [&str; 3] = [
     "/dev/input/event0", // power
     "/dev/input/event1", // gpio button
     "/dev/input/event2", // touch
 ];
 
+/// Custom `nvtl_lcd` framebuffer commit ioctl. The ST7789V3 panel is driven
+/// through a parallel EBI2 DAMAGE/partial-update framebuffer: a plain
+/// `write()` only dirties the kernel shadow buffer; nothing reaches the panel
+/// until the driver's `nvtl_lcd_ioctl` handler is invoked with a dirty
+/// rectangle to copy out. The stock Qt app (`devuiappd`, linuxfb) issues
+/// exactly this ioctl after each frame.
+///
+/// Command encodes `_IOC(_IOC_NONE, 0x99, 0x99, 0)`; the argument is a
+/// pointer to `struct { u32 x0, y0, width, height; }` (little-endian, 16B),
+/// verified by strace of `devuiappd` and live register-window traces.
+const NVTL_LCD_IOCTL_COMMIT: libc::c_int = 0x9999;
+
+/// The dirty-rectangle argument for the commit ioctl.
+#[repr(C)]
+struct DirtyRect {
+    x0: u32,
+    y0: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Write the full RGB888 frame to `/dev/fb0` and commit it to the panel.
+///
+/// Runs synchronously on the async worker (cheap: one 230400-byte write at
+/// 10 Hz), leveraging `libc` for the custom ioctl since the panel driver does
+/// not flush on write. A full-screen dirty rect is used on every frame — the
+/// panel has no backlight-independent damage tracking to exploit at 320x240,
+/// and the driver rejects zero/invalid dimensions.
 async fn write_framebuffer(frame: &[u8]) -> std::io::Result<()> {
-    let mut f = OpenOptions::new().write(true).open(FB_PATH).await?;
-    f.write_all(frame).await?;
-    f.flush().await?;
-    Ok(())
+    let frame = frame.to_vec();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+
+        let mut f = OpenOptions::new().write(true).open(FB_PATH)?;
+        f.write_all(&frame)?;
+        f.flush()?;
+
+        // Commit the full-screen dirty rectangle to the panel.
+        let rect = DirtyRect {
+            x0: 0,
+            y0: 0,
+            width: FB_W,
+            height: FB_H,
+        };
+        let ret = unsafe { libc::ioctl(f.as_raw_fd(), NVTL_LCD_IOCTL_COMMIT, &rect as *const DirtyRect) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e))?
 }
 
 /// Spawn a blocking reader for one input device into a channel of raw events.
