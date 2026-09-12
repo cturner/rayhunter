@@ -28,15 +28,20 @@ pub enum InputEvent {
     PowerDoublePress,
 }
 
-/// Size of a Linux `struct input_event` = 24 bytes (i64 x2 + u16 x2 + i32).
-const INPUT_EVENT_SIZE: usize = 24;
+/// Size of a Linux `struct input_event` for this target (armv7-unknown-linux-
+/// musleabihf, 32-bit): `struct timeval` = 2x i32 = 8 bytes, then u16 type,
+/// u16 code, i32 value => 16 bytes. (On 64-bit targets `timeval` is 16 bytes,
+/// making the struct 24 bytes — offsets shift accordingly.)
+const INPUT_EVENT_SIZE: usize = 16;
 
 /// Decode a little-endian `struct input_event` into (type, code, value).
+///
+/// 32-bit (armv7) layout: tv_sec[0..4] tv_usec[4..8] type[8..10] code[10..12]
+/// value[12..16].
 fn decode_ev(buf: &[u8]) -> (u16, u16, i32) {
-    // struct timeval { i64 tv_sec; i64 tv_usec }
-    let t = u16::from_le_bytes([buf[16], buf[17]]);
-    let code = u16::from_le_bytes([buf[18], buf[19]]);
-    let value = i32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+    let t = u16::from_le_bytes([buf[8], buf[9]]);
+    let code = u16::from_le_bytes([buf[10], buf[11]]);
+    let value = i32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
     (t, code, value)
 }
 
@@ -211,11 +216,11 @@ mod tests {
 
     #[test]
     fn decode_touch_x() {
-        // EV_ABS, code=ABS_MT_POSITION_X, value=160
-        let mut ev = [0u8; 24];
-        ev[16] = EV_ABS as u8; // type lo
-        ev[18] = ABS_MT_POSITION_X as u8;
-        ev[20] = 160;
+        // EV_ABS, code=ABS_MT_POSITION_X, value=160 (16-byte armv7 layout)
+        let mut ev = [0u8; 16];
+        ev[8] = EV_ABS as u8; // type lo
+        ev[10] = ABS_MT_POSITION_X as u8;
+        ev[12] = 160;
         let (t, code, value) = parse_event(&ev);
         assert_eq!(t, EV_ABS);
         assert_eq!(code, ABS_MT_POSITION_X);

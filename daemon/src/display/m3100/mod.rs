@@ -48,7 +48,7 @@ const INPUT_DEVICES: [&str; 3] = [
 /// Command encodes `_IOC(_IOC_NONE, 0x99, 0x99, 0)`; the argument is a
 /// pointer to `struct { u32 x0, y0, width, height; }` (little-endian, 16B),
 /// verified by strace of `devuiappd` and live register-window traces.
-const NVTL_LCD_IOCTL_COMMIT: libc::c_int = 0x9999;
+const NVTL_LCD_IOCTL_COMMIT: u64 = 0x9999;
 
 /// The dirty-rectangle argument for the commit ioctl.
 #[repr(C)]
@@ -84,7 +84,7 @@ async fn write_framebuffer(frame: &[u8]) -> std::io::Result<()> {
             width: FB_W,
             height: FB_H,
         };
-        let ret = unsafe { libc::ioctl(f.as_raw_fd(), NVTL_LCD_IOCTL_COMMIT, &rect as *const DirtyRect) };
+        let ret = unsafe { libc::ioctl(f.as_raw_fd(), NVTL_LCD_IOCTL_COMMIT as _, &rect as *const DirtyRect) };
         if ret < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -110,7 +110,7 @@ fn spawn_input_reader(
                 return;
             }
         };
-        let mut buf = [0u8; 24];
+        let mut buf = [0u8; 16];
         loop {
             if shutdown.is_cancelled() {
                 return;
