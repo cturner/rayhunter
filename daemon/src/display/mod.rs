@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 mod generic_framebuffer;
 
 pub mod headless;
+pub mod m3100;
 pub mod orbic;
 pub mod tmobile;
 pub mod tplink;

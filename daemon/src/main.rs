@@ -258,9 +258,10 @@ async fn run_with_config(
             Device::OrbicR500L5 => display::headless::update_ui,
             // Netgear M6 Pro: no onboard display; headless web UI (like R500L5).
             Device::Mr6500 => display::headless::update_ui,
-            // Inseego MiFi X Pro M3100 (SDX65, same diag stack as MR6500):
-            // no onboard display; headless web UI.
-            Device::M3100 => display::headless::update_ui,
+            // Inseego MiFi X Pro M3100: 320x240 RGB888 framebuffer renderer
+            // (same panel + approach as MR6500; requires stopping devui.service
+            // which runs the stock Qt devuiappd that owns /dev/fb0).
+            Device::M3100 => display::m3100::update_ui,
         };
         update_ui(&task_tracker, &config, shutdown_token.clone(), ui_update_rx);
 
