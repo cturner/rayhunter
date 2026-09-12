@@ -258,6 +258,9 @@ async fn run_with_config(
             Device::OrbicR500L5 => display::headless::update_ui,
             // Netgear M6 Pro: no onboard display; headless web UI (like R500L5).
             Device::Mr6500 => display::headless::update_ui,
+            // Inseego MiFi X Pro M3100 (SDX65, same diag stack as MR6500):
+            // no onboard display; headless web UI.
+            Device::M3100 => display::headless::update_ui,
         };
         update_ui(&task_tracker, &config, shutdown_token.clone(), ui_update_rx);
 
