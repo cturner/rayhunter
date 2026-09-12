@@ -66,10 +66,13 @@ pub struct InputDecoder {
     last_x: i32,
     last_y: i32,
     touch_down_at: Option<Instant>,
-    // accumulated raw X/Y deltas since touch-down for swipe detection
+    // down-point + bounding box since touch-down (for robust tap/swipe split)
     down_x: i32,
     down_y: i32,
-    moved: bool,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
     // power double-press
     last_power_up: Option<Instant>,
     // gpio button
@@ -86,7 +89,10 @@ impl Default for InputDecoder {
             touch_down_at: None,
             down_x: 0,
             down_y: 0,
-            moved: false,
+            min_x: 0,
+            max_x: 0,
+            min_y: 0,
+            max_y: 0,
             last_power_up: None,
             last_button_up: None,
             pending: Vec::new(),
@@ -95,8 +101,8 @@ impl Default for InputDecoder {
 }
 
 /// Classification tolerances.
-const SWIPE_DISTANCE: i32 = 30;
-const TAP_MAX_MOVE: i32 = 12;
+const SWIPE_DISTANCE: i32 = 36;
+const TAP_MAX_MOVE: i32 = 18;
 const TAP_MAX_DURATION: Duration = Duration::from_millis(500);
 
 impl InputDecoder {
@@ -118,7 +124,10 @@ impl InputDecoder {
                         self.touch_down_at = Some(now);
                         self.down_x = self.last_x;
                         self.down_y = self.last_y;
-                        self.moved = false;
+                        self.min_x = self.last_x;
+                        self.max_x = self.last_x;
+                        self.min_y = self.last_y;
+                        self.max_y = self.last_y;
                     } else if value == 0 {
                         // Touch release -> decide tap vs swipe.
                         if self.touching {
@@ -140,16 +149,16 @@ impl InputDecoder {
                 if code == ABS_MT_POSITION_X || code == ABS_X {
                     let nx = value;
                     if nx != self.last_x {
-                        self.moved = self.moved
-                            || (nx - self.down_x).abs() > TAP_MAX_MOVE;
                         self.last_x = nx;
+                        self.min_x = self.min_x.min(nx);
+                        self.max_x = self.max_x.max(nx);
                     }
                 } else if code == ABS_MT_POSITION_Y || code == ABS_Y {
                     let ny = value;
                     if ny != self.last_y {
-                        self.moved = self.moved
-                            || (ny - self.down_y).abs() > TAP_MAX_MOVE;
                         self.last_y = ny;
+                        self.min_y = self.min_y.min(ny);
+                        self.max_y = self.max_y.max(ny);
                     }
                 }
             }
@@ -158,19 +167,44 @@ impl InputDecoder {
         }
     }
 
-    fn finish_touch(&mut self, _now: Instant) {
-        let x = self.last_x as u16;
-        let y = self.last_y as u16;
+    fn finish_touch(&mut self, now: Instant) {
         let dx = self.last_x - self.down_x;
-        let _dy = self.last_y - self.down_y;
+        let dy = self.last_y - self.down_y;
+        // Bounding-box span since touch-down (insensitive to jitter/reversal).
+        let span_x = self.max_x - self.min_x;
+        let span_y = self.max_y - self.min_y;
+        let duration = now - self.touch_down_at.unwrap_or(now);
 
-        if dx.abs() >= SWIPE_DISTANCE {
-            self.pending.push(InputEvent::Swipe { dx });
-        } else if !self.moved {
-            // Quick contact = tap.
+        // A swipe is defined by the dominant axis travelling far enough; a
+        // tap is a short, contained contact within a modest bounding box.
+        let horizontal = span_x >= SWIPE_DISTANCE && span_x >= span_y;
+        let vertical = span_y >= SWIPE_DISTANCE && span_y > span_x;
+
+        if horizontal || vertical {
+            // Dominant horizontal swipe -> direction from net dx.
+            // (Vertical swipes are reported too; the UI maps them by dx sign
+            // only when dx dominates, else falls back to a horizontal demo.)
+            if horizontal {
+                let sign = if dx >= 0 { 1 } else { -1 };
+                self.pending.push(InputEvent::Swipe { dx: sign * span_x });
+            } else {
+                // Vertical swipe: no dedicated event; treat as a downward/upward
+                // by reusing dx sign from dy so the info-panel cycler still acts.
+                let sign = if dy >= 0 { 1 } else { -1 };
+                self.pending.push(InputEvent::Swipe { dx: sign * span_y });
+            }
+        } else if span_x <= TAP_MAX_MOVE && span_y <= TAP_MAX_MOVE {
+            // Contained contact within tolerance -> tap.
+            let x = self.last_x as u16;
+            let y = self.last_y as u16;
+            self.pending.push(InputEvent::Tap { x, y });
+        } else if duration <= TAP_MAX_DURATION {
+            // Fast but slightly larger travel (e.g. a rough tap) still counts.
+            let x = self.last_x as u16;
+            let y = self.last_y as u16;
             self.pending.push(InputEvent::Tap { x, y });
         }
-        // else: slow drag, ignore.
+        // else: slow drag within the dead-zone -> ignore.
     }
 
     fn finish_power(&mut self, now: Instant) {
@@ -247,6 +281,35 @@ mod tests {
         d.feed((EV_ABS, ABS_MT_POSITION_Y, 50));
         d.feed((EV_KEY, BTN_TOUCH, 1));
         d.feed((EV_ABS, ABS_MT_POSITION_X, 200)); // big move right
+        d.feed((EV_KEY, BTN_TOUCH, 0));
+        let evs = d.drain();
+        assert!(matches!(evs.as_slice(), [InputEvent::Swipe { dx }] if *dx > 0));
+    }
+
+    #[test]
+    fn tap_with_jitter_is_still_tap() {
+        let mut d = InputDecoder::new();
+        d.feed((EV_ABS, ABS_MT_POSITION_X, 100));
+        d.feed((EV_ABS, ABS_MT_POSITION_Y, 50));
+        d.feed((EV_KEY, BTN_TOUCH, 1));
+        // Finger roll of ~10px within TAP_MAX_MOVE -> still a tap.
+        d.feed((EV_ABS, ABS_MT_POSITION_X, 106));
+        d.feed((EV_ABS, ABS_MT_POSITION_Y, 56));
+        d.feed((EV_ABS, ABS_MT_POSITION_X, 110));
+        d.feed((EV_KEY, BTN_TOUCH, 0));
+        let evs = d.drain();
+        assert!(matches!(evs.as_slice(), [InputEvent::Tap { .. }]));
+    }
+
+    #[test]
+    fn diagonal_swipe_registers() {
+        let mut d = InputDecoder::new();
+        d.feed((EV_ABS, ABS_MT_POSITION_X, 100));
+        d.feed((EV_ABS, ABS_MT_POSITION_Y, 50));
+        d.feed((EV_KEY, BTN_TOUCH, 1));
+        // Horizontal-dominant diagonal (X moves 80px, Y drifts 20px).
+        d.feed((EV_ABS, ABS_MT_POSITION_X, 180));
+        d.feed((EV_ABS, ABS_MT_POSITION_Y, 70));
         d.feed((EV_KEY, BTN_TOUCH, 0));
         let evs = d.drain();
         assert!(matches!(evs.as_slice(), [InputEvent::Swipe { dx }] if *dx > 0));
