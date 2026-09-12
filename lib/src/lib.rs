@@ -55,6 +55,10 @@ pub enum Device {
     /// No /dev/diag chardev; diag I/O is carried over Qualcomm QRTR via
     /// diag-router (CMD = node 3/port 17, DATA = node 2/port 16412).
     Mr6500,
+    /// Inseego MiFi X Pro M3100 (SDX65 "sdxlemur", same silicon as MR6500).
+    /// Config value: "m3100". Shares the MR6500 DCI transport: no /dev/diag
+    /// chardev, live diag delivered over the diag-router AF_UNIX socket.
+    M3100,
 }
 
 /// Facts about the device rayhunter is running on, gathered at runtime and

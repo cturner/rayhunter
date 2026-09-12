@@ -176,9 +176,10 @@ impl DiagDevice {
     }
 
     async fn try_new(configured_device: &Device) -> DiagResult<Self> {
-        // The MR6500 (SDX65) has no /dev/diag; its live log stream is delivered
-        // over the diag-router AF_UNIX DCI socket (raw QRTR DATA is DCI-gated).
-        if *configured_device == Device::Mr6500 {
+        // The MR6500 and M3100 (both SDX65) have no /dev/diag; their live log
+        // stream is delivered over the diag-router AF_UNIX DCI socket (raw
+        // QRTR DATA is DCI-gated).
+        if matches!(*configured_device, Device::Mr6500 | Device::M3100) {
             return Self::try_new_dci().await;
         }
 
