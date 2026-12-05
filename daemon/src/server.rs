@@ -121,6 +121,11 @@ pub async fn serve_static(
             include_bytes!("../web/build/favicon.png"),
         )
             .into_response(),
+        "rayhunter.html" => (
+            [(header::CONTENT_TYPE, HeaderValue::from_static("text/html"))],
+            include_bytes!("../web/build/rayhunter.html"),
+        )
+            .into_response(),
         "index.html" => (
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static("text/html")),

@@ -24,3 +24,4 @@
 
 # Exploratory reverse-engineering probes (not library code)
 /lib/examples/
+/rayhunter-daemon.v0.12.bak
