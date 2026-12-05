@@ -50,6 +50,82 @@ pub struct ServerState {
     pub wifi_scan_lock: tokio::sync::Mutex<()>,
     pub gps_state: Arc<RwLock<Option<GpsData>>>,
     pub update_status_lock: Arc<RwLock<UpdateStatus>>,
+    /// Most recent DisplayState pushed by the diag thread; read by
+    /// /api/rayhunter-stats to report warning level to on-device displays.
+    pub current_display_state: Arc<RwLock<DisplayState>>,
+}
+
+/// Aggregated rayhunter status for on-device displays (LCD/web dashboards).
+#[derive(Serialize)]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+pub struct RayhunterStats {
+    /// Whether rayhunter is currently recording
+    pub recording: bool,
+    /// Name of the current recording, if any
+    pub recording_name: Option<String>,
+    /// Bytes captured in the current recording, if any
+    pub recording_bytes: usize,
+    /// Total number of recordings on the device (including the active one)
+    pub recordings_total: usize,
+    /// Number of recordings queued for analysis
+    pub analysis_queued: usize,
+    /// Name of the recording currently being analyzed
+    pub analysis_running: Option<String>,
+    /// Number of recordings with completed analysis
+    pub analysis_finished: usize,
+    /// Configured device
+    pub device: String,
+    /// rayhunter daemon version
+    pub rayhunter_version: String,
+    /// System clock of the device (as an RFC 3339 string)
+    pub system_time: String,
+    /// Current warning severity (0 = none, 1 = low, 2 = medium, 3 = high)
+    pub warning_level: u8,
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/rayhunter-stats",
+    tag = "Status",
+    responses(
+        (status = StatusCode::OK, description = "Aggregated recording/analysis/warning status", body = RayhunterStats),
+    ),
+))]
+pub async fn get_rayhunter_stats(
+    State(state): State<Arc<ServerState>>,
+) -> Json<RayhunterStats> {
+    let qmdl_store = state.qmdl_store_lock.read().await;
+    let analysis = state.analysis_status_lock.read().await;
+    let display_state = *state.current_display_state.read().await;
+
+    let (recording_name, recording_bytes) = match qmdl_store.current_entry {
+        Some(idx) => qmdl_store
+            .manifest
+            .entries
+            .get(idx)
+            .map(|e| (Some(e.name.clone()), e.qmdl_size_bytes))
+            .unwrap_or((Some("<unknown>".to_string()), 0)),
+        None => (None, 0),
+    };
+
+    let warning_level = match display_state {
+        DisplayState::WarningDetected { event_type } => event_type as u8,
+        _ => 0,
+    };
+
+    Json(RayhunterStats {
+        recording: recording_name.is_some(),
+        recording_name,
+        recording_bytes,
+        recordings_total: qmdl_store.manifest.entries.len(),
+        analysis_queued: analysis.queued_len(),
+        analysis_running: analysis.running().map(str::to_string),
+        analysis_finished: analysis.finished_len(),
+        device: format!("{:?}", state.config.device),
+        rayhunter_version: rayhunter::util::RuntimeMetadata::new().rayhunter_version,
+        system_time: chrono::Local::now().to_rfc3339(),
+        warning_level,
+    })
 }
 
 #[cfg_attr(feature = "apidocs", utoipa::path(
@@ -640,6 +716,7 @@ mod tests {
             wifi_scan_lock: tokio::sync::Mutex::new(()),
             gps_state: Arc::new(RwLock::new(None)),
             update_status_lock: Arc::new(RwLock::new(UpdateStatus::default())),
+            current_display_state: Arc::new(RwLock::new(DisplayState::Paused)),
         })
     }
 

@@ -28,9 +28,9 @@ use crate::notifications::{NotificationService, run_notification_worker};
 use crate::pcap::get_pcap;
 use crate::qmdl_store::RecordingStore;
 use crate::server::{
-    ServerState, debug_set_display_state, get_analyzers, get_config, get_qmdl, get_time,
-    get_wifi_status, get_zip, scan_wifi, serve_static, set_config, set_time_offset,
-    test_notification,
+    ServerState, debug_set_display_state, get_analyzers, get_config, get_qmdl,
+    get_rayhunter_stats, get_time, get_wifi_status, get_zip, scan_wifi, serve_static,
+    set_config, set_time_offset, test_notification,
 };
 use crate::stats::{get_qmdl_manifest, get_system_stats, get_update_status};
 use crate::update::{UpdateStatus, run_update_check_worker};
@@ -86,6 +86,7 @@ fn get_router() -> AppRouter {
         .route("/api/time", get(get_time))
         .route("/api/time-offset", post(set_time_offset))
         .route("/api/debug/display-state", post(debug_set_display_state))
+        .route("/api/rayhunter-stats", get(get_rayhunter_stats))
         .route("/api/gps", get(get_gps))
         .route("/api/gps", post(post_gps))
         .route("/", get(|| async { Redirect::permanent("/index.html") }))
@@ -214,6 +215,8 @@ async fn run_with_config(
     let qmdl_store_lock = Arc::new(RwLock::new(store));
     let (diag_tx, diag_rx) = mpsc::channel::<DiagDeviceCtrlMessage>(1);
     let (ui_update_tx, ui_update_rx) = mpsc::channel::<display::DisplayState>(1);
+    let current_display_state: Arc<RwLock<display::DisplayState>> =
+        Arc::new(RwLock::new(display::DisplayState::Paused));
     let (analysis_tx, analysis_rx) = mpsc::channel::<AnalysisCtrlMessage>(5);
     let restart_token = CancellationToken::new();
     let shutdown_token = restart_token.child_token();
@@ -265,7 +268,20 @@ async fn run_with_config(
             // which runs the stock Qt devuiappd that owns /dev/fb0).
             Device::M3100 => display::m3100::update_ui,
         };
-        update_ui(&task_tracker, &config, shutdown_token.clone(), ui_update_rx);
+        // Tee display-state updates: keep the latest state readable by
+        // /api/rayhunter-stats while still forwarding to the display task.
+        let (ui_fwd_tx, ui_fwd_rx) = mpsc::channel::<display::DisplayState>(1);
+        let tee_state = current_display_state.clone();
+        task_tracker.spawn(async move {
+            let mut ui_update_rx = ui_update_rx;
+            while let Some(state) = ui_update_rx.recv().await {
+                *tee_state.write().await = state;
+                if ui_fwd_tx.send(state).await.is_err() {
+                    break;
+                }
+            }
+        });
+        update_ui(&task_tracker, &config, shutdown_token.clone(), ui_fwd_rx);
 
         info!("Starting Key Input service");
         key_input::run_key_input_thread(
@@ -368,6 +384,7 @@ async fn run_with_config(
         wifi_scan_lock: tokio::sync::Mutex::new(()),
         gps_state: Arc::new(tokio::sync::RwLock::new(initial_gps)),
         update_status_lock: update_status_lock.clone(),
+        current_display_state,
     });
     run_server(&task_tracker, state, shutdown_token.clone()).await;
 

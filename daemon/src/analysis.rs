@@ -119,6 +119,21 @@ impl AnalysisStatus {
             finished: existing_recordings,
         }
     }
+
+    /// Number of recordings queued for analysis.
+    pub fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// Name of the recording currently being analyzed, if any.
+    pub fn running(&self) -> Option<&str> {
+        self.running.as_deref()
+    }
+
+    /// Number of recordings whose analysis has finished.
+    pub fn finished_len(&self) -> usize {
+        self.finished.len()
+    }
 }
 
 pub enum AnalysisCtrlMessage {
