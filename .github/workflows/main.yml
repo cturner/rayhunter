@@ -63,12 +63,12 @@ jobs:
           else
             echo "code_count=$(git diff --name-only $lcommit...HEAD | grep -e ^daemon -e ^installer -e ^check -e ^lib -e ^rootshell -e ^telcom-parser | wc -l)" >> "$GITHUB_OUTPUT"
             echo "daemon_count=$(git diff --name-only $lcommit...HEAD | grep -e ^daemon -e ^lib -e ^telcom-parser | wc -l)" >> "$GITHUB_OUTPUT"
-            echo "web_count=$(git diff --name-only $lcommit...HEAD | grep -e ^daemon/web | wc -l)" >> "$GITHUB_OUTPUT"
+            echo "web_count=$(git diff --name-only $lcommit...HEAD | grep -e ^daemon/web -e '^package-lock\.json$' | wc -l)" >> "$GITHUB_OUTPUT"
             echo "docs_count=$(git diff --name-only $lcommit...HEAD | grep -e ^book.toml -e ^doc | wc -l)" >> "$GITHUB_OUTPUT"
             echo "rootshell_count=$(git diff --name-only $lcommit...HEAD | grep -e ^rootshell | wc -l)" >> "$GITHUB_OUTPUT"
 
             installer_count=$(git diff --name-only $lcommit...HEAD | grep -e ^installer/ | wc -l)
-            installer_gui_count=$(git diff --name-only $lcommit...HEAD | grep -e ^installer-gui | wc -l)
+            installer_gui_count=$(git diff --name-only $lcommit...HEAD | grep -e ^installer-gui -e '^package-lock\.json$' | wc -l)
 
             if [ $installer_count != "0" ] || [ $installer_gui_count != "0" ]; then
               echo "installer_build=1" >> "$GITHUB_OUTPUT"
@@ -103,7 +103,6 @@ jobs:
   mdbook_build:
     name: Build mdBook for Github Pages
     needs: mdbook_test
-    if: ${{ github.ref == 'refs/heads/main' }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -144,10 +143,8 @@ jobs:
       run: cargo fmt --all --check
     - name: Check
       run: |
-        pushd daemon/web
-        npm install
-        npm run build
-        popd
+        npm ci
+        npm run build -w daemon/web
         cargo check --verbose
     - name: Run tests
       run: |
@@ -192,17 +189,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    defaults:
-      run:
-        working-directory: daemon/web
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: npm install
-      - run: npm run lint
-      - run: npm run check
-      - run: npm run test
+      - run: npm ci
+      - run: npm run lint -w daemon/web
+      - run: npm run check -w daemon/web
+      - run: npm run test -w daemon/web
 
   test_installer_frontend:
     needs: files_changed
@@ -210,16 +204,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    defaults:
-      run:
-        working-directory: installer-gui
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: npm install
-      - run: npm run lint
-      - run: npm run check
+      - run: npm ci
+      - run: npm run lint -w installer-gui
+      - run: npm run check -w installer-gui
 
   windows_installer_check_and_test:
     needs: files_changed
@@ -359,10 +350,8 @@ jobs:
           persist-credentials: false
       - name: Build frontend
         run: |
-          pushd daemon/web
-          npm install
-          npm run build
-          popd
+          npm ci
+          npm run build -w daemon/web
       - name: Cache musl-cross toolchain
         uses: actions/cache@v4
         with:
@@ -487,9 +476,8 @@ jobs:
       - name: Build GUI installer
         shell: bash
         run: |
-          cd installer-gui
-          npm install
-          npm run tauri build -- --target ${{ matrix.platform.target }}
+          npm ci
+          npm run tauri build -w installer-gui -- --target ${{ matrix.platform.target }}
       - uses: actions/upload-artifact@v4
         with:
           name: gui-installer-${{ matrix.platform.name }}-appimage
@@ -518,13 +506,6 @@ jobs:
       - files_changed
       - installer_gui_check
       - test_installer_frontend
-    strategy:
-      matrix:
-        platform:
-          - name: macos-arm
-            target: aarch64-apple-darwin
-          - name: macos-intel
-            target: x86_64-apple-darwin
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -533,25 +514,25 @@ jobs:
       - uses: actions/download-artifact@v4
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
-      - name: Add Rust target
-        run: rustup target add ${{ matrix.platform.target }}
+      - name: Add Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           # Workaround for https://github.com/Swatinem/rust-cache/issues/341
           # bin caching breaks cargo resolution on macOS 15 runner images
           cache-bin: 'false'
       - name: Build GUI installer
+        env:
+          TARGET: universal-apple-darwin
         shell: bash
         run: |
-          cd installer-gui
-          npm install
-          npm run tauri build -- --target ${{ matrix.platform.target }}
-          cd ..
-          mv "target/${{ matrix.platform.target }}/release/bundle/macos/"*.app .
-          zip -r "rayhunter-installer-${{ matrix.platform.name }}.app.zip" ./*.app
+          npm ci
+          npm run tauri build -w installer-gui -- --target "$TARGET"
+          mv "target/$TARGET/release/bundle/macos/"*.app .
+          zip -r "rayhunter-installer-macos.app.zip" ./*.app
       - uses: actions/upload-artifact@v4
         with:
-          name: gui-installer-${{ matrix.platform.name }}-app
+          name: gui-installer-macos-app
           path: ./*.app.zip
           if-no-files-found: error
 
@@ -583,9 +564,8 @@ jobs:
       - name: Build GUI installer
         shell: bash
         run: |
-          cd installer-gui
-          npm install
-          npm run tauri build -- --target ${{ env.TARGET }}
+          npm ci
+          npm run tauri build -w installer-gui -- --target ${{ env.TARGET }}
       - uses: actions/upload-artifact@v4
         with:
           name: gui-installer-msi
@@ -681,13 +661,9 @@ jobs:
           name: api-docs
           path: api-docs
 
-  github_pages_publish:
-    name: Upload new documentation to Github Pages
-    if: ${{ github.ref == 'refs/heads/main' }}
-    permissions:
-      pages: write
-      contents: write
-      id-token: write
+  github_pages_stage:
+    name: Stage Github Pages artifact
+    permissions: {}
     needs:
       - mdbook_build
       - openapi_build
@@ -702,5 +678,23 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: book
+
+  github_pages_publish:
+    name: Deploy documentation to Github Pages
+    if: ${{ github.ref == 'refs/heads/main' }}
+    needs:
+      - github_pages_stage
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy Github Pages
+        id: deployment
         uses: actions/deploy-pages@v4

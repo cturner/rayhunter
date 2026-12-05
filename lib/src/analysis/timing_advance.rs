@@ -1,8 +1,6 @@
-use std::borrow::Cow;
-
 use chrono::{DateTime, FixedOffset};
 
-use super::analyzer::{Analyzer, Event, EventType};
+use super::analyzer::{Analyzer, AnalyzerMetadata, Event, EventType};
 use super::information_element::{InformationElement, LteInformationElement};
 
 /// The maximum valid timing advance (N_TA) value defined by 3GPP.
@@ -40,23 +38,23 @@ impl TimingAdvanceAnalyzer {
 }
 
 impl Analyzer for TimingAdvanceAnalyzer {
-    fn get_name(&self) -> Cow<'_, str> {
-        Cow::from("Timing advance anomaly")
-    }
-
-    fn get_description(&self) -> Cow<'_, str> {
-        Cow::from(
-            "Flags MAC Random Access Responses whose timing advance (N_TA) is \
-             out of the 3GPP valid range (reserved values 1283..=2047), or \
-             unexpectedly zero — both are fingerprints associated with fake or \
-             non-compliant base stations. A zero timing advance also occurs \
-             legitimately when the UE is very close to a real cell, so treat \
-             zero-TA alerts as a weaker signal than reserved-range alerts.",
-        )
-    }
-
-    fn get_version(&self) -> u32 {
-        1
+    fn metadata() -> AnalyzerMetadata
+    where
+        Self: Sized,
+    {
+        AnalyzerMetadata {
+            key: "timing_advance".into(),
+            default_enabled: true,
+            name: "Timing advance anomaly".into(),
+            description: "Flags MAC Random Access Responses whose timing advance (N_TA) is \
+                         out of the 3GPP valid range (reserved values 1283..=2047), or \
+                         unexpectedly zero — both are fingerprints associated with fake or \
+                         non-compliant base stations. A zero timing advance also occurs \
+                         legitimately when the UE is very close to a real cell, so treat \
+                         zero-TA alerts as a weaker signal than reserved-range alerts."
+                .into(),
+            version: 1,
+        }
     }
 
     fn analyze_information_element(

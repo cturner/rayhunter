@@ -3,6 +3,8 @@
 .DS_Store
 /tools/build-wpa-supplicant
 
+/node_modules
+
 # MR6500 / SDX65 scrap — firmware images, keys, caches (multi-GB; not source)
 /netgear-mr6500/
 /qdb.bin
